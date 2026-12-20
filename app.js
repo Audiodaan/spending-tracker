@@ -1,0 +1,359 @@
+'use strict';
+/* Spending tracker - one-file app. Data lives in a Google Sheet, reached through an Apps Script web app.
+   Everything is cached on the device, and changes are queued so logging works offline. */
+
+const LS = { cfg: 'st_cfg', data: 'st_data', queue: 'st_queue' };
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const C = { teal: '#0F766E', amber: '#B45309', red: '#B42318', grey: '#5B6163' };
+
+let cfg = load(LS.cfg, { url: '', key: '' });
+let data = load(LS.data, null);
+let queue = load(LS.queue, []);
+let syncing = false, lastSyncError = '';
+let draft = null; // the entry being logged or edited
+let limitDraft = null; // the limits screen's working copy
+
+function load(k, d) { try { const v = JSON.parse(localStorage.getItem(k)); return v == null ? d : v; } catch (e) { return d; } }
+function save(k, v) { localStorage.setItem(k, JSON.stringify(v)); }
+function uid() { return (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2)); }
+function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+function eur(n, dec) { const v = Number(n) || 0; return '€ ' + v.toLocaleString('en-GB', { minimumFractionDigits: dec ? 2 : 0, maximumFractionDigits: dec ? 2 : 0 }); }
+function pad(n) { return String(n).padStart(2, '0'); }
+function today() { const d = new Date(); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
+function monthOf(dateStr) { return String(dateStr).slice(0, 7); }
+function curMonth() { return today().slice(0, 7); }
+function monthName(m) { return MONTHS[Number(m.slice(5, 7)) - 1] + ' ' + m.slice(0, 4); }
+function daysIn(m) { return new Date(Number(m.slice(0, 4)), Number(m.slice(5, 7)), 0).getDate(); }
+function addMonths(m, n) { const d = new Date(Number(m.slice(0, 4)), Number(m.slice(5, 7)) - 1 + n, 1); return d.getFullYear() + '-' + pad(d.getMonth() + 1); }
+function toast(msg) { const t = document.getElementById('toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('show'), 2200); }
+
+/* ---------- Server ---------- */
+async function apiGet() {
+  const r = await fetch(cfg.url + '?key=' + encodeURIComponent(cfg.key), { redirect: 'follow' });
+  const j = await r.json();
+  if (!j.ok) throw new Error(j.error || 'server error');
+  return j.data;
+}
+async function apiPost(ops) {
+  const r = await fetch(cfg.url, { method: 'POST', redirect: 'follow', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ key: cfg.key, ops }) });
+  const j = await r.json();
+  if (!j.ok) throw new Error(j.error || 'server error');
+  return j.data;
+}
+async function sync() {
+  if (!cfg.url || !cfg.key || syncing) return;
+  syncing = true; render();
+  try {
+    let fresh;
+    if (queue.length) {
+      const sending = queue.slice();
+      fresh = await apiPost(sending);
+      queue = queue.slice(sending.length); save(LS.queue, queue);
+    } else fresh = await apiGet();
+    data = applyQueue(fresh); save(LS.data, fresh);
+    lastSyncError = '';
+  } catch (e) { lastSyncError = navigator.onLine ? 'Could not reach the sheet (' + e.message + ')' : 'Offline. Changes are saved on this device.'; }
+  syncing = false; render();
+}
+function serverData() { return load(LS.data, null); }
+/** The sheet's data plus the changes still waiting to be sent, so the screens are always up to date. */
+function applyQueue(base) {
+  if (!base) return base;
+  const d = JSON.parse(JSON.stringify(base));
+  for (const op of queue) {
+    if (op.type === 'addEntry' || op.type === 'updateEntry') { d.entries = d.entries.filter((e) => e.id !== op.entry.id); d.entries.push(op.entry); }
+    else if (op.type === 'deleteEntry') d.entries = d.entries.filter((e) => e.id !== op.id);
+    else if (op.type === 'addChange') d.changes.push(op.change);
+  }
+  return d;
+}
+function queueOp(op) { op.opId = uid(); queue.push(op); save(LS.queue, queue); data = applyQueue(serverData()); sync(); }
+
+/* ---------- Money logic ---------- */
+function setting(name, dflt) { const s = (data.settings || []).find((x) => String(x.name).toLowerCase().startsWith(name)); return s ? Number(s.value) : dflt; }
+function rate() { return setting('gbp to eur', 1.17); }
+function cats(kind) { return (data.categories || []).filter((c) => c.kind === kind && String(c.active || 'yes').toLowerCase() !== 'no'); }
+function inRange(m, from, until) { return (!from || String(from) <= m) && (!until || m <= String(until)); }
+/** Latest change that covers month m wins; otherwise the category's standard limit. */
+function limitFor(name, m, dflt) {
+  let best = null, bestIdx = -1;
+  (data.changes || []).forEach((c, i) => {
+    if (c.what !== name || !inRange(m, c.from, c.until)) return;
+    if (!best || String(c.from) > String(best.from) || (String(c.from) === String(best.from) && i > bestIdx)) { best = c; bestIdx = i; }
+  });
+  return best ? Number(best.amount) : Number(dflt) || 0;
+}
+function catLimit(c, m) { return limitFor(c.name, m, c.limit); }
+function savingGoal(m) { return limitFor('Saving goal', m, 0); }
+function toEur(amount, currency) { return currency === 'GBP' ? amount * rate() : amount; }
+function fixedMonthly(m) {
+  return (data.fixed || []).filter((f) => inRange(m, f.from, f.until)).reduce((s, f) => s + toEur(Number(f.amount) || 0, f.currency) / (f.often === 'yearly' ? 12 : 1), 0);
+}
+function entriesIn(m, type) { return (data.entries || []).filter((e) => monthOf(e.date) === m && (!type || e.type === type)); }
+function entriesInYear(y, type) { return (data.entries || []).filter((e) => String(e.date).slice(0, 4) === y && (!type || e.type === type)); }
+function sum(list) { return list.reduce((s, e) => s + (Number(e.eur) || 0), 0); }
+function spentCat(name, m) { return sum(entriesIn(m, 'spend').filter((e) => e.category === name)); }
+function spentCatYear(name, y) { return sum(entriesInYear(y, 'spend').filter((e) => e.category === name)); }
+function salary() { return setting('expected monthly salary', 0); }
+function pot() { return setting('irregular', 0); }
+function available(m) { return salary() - fixedMonthly(m) - pot(); }
+function tone(spent, limit, pace) { if (spent > limit) return C.red; if (limit > 0 && spent / limit > pace + 0.2) return C.amber; return C.teal; }
+function paceOf(m) { return m === curMonth() ? new Date().getDate() / daysIn(m) : (m < curMonth() ? 1 : 0); }
+
+/* ---------- Screens ---------- */
+function bar(spent, limit, color, pace) {
+  const w = limit > 0 ? Math.min(100, Math.round(spent / limit * 100)) : (spent > 0 ? 100 : 0);
+  return `<div class="track"><div class="fill" style="width:${w}%;background:${color}"></div>${pace != null ? `<div class="pace" style="left:${Math.round(pace * 100)}%"></div>` : ''}</div>`;
+}
+function syncLine() {
+  const waiting = queue.length ? `${queue.length} change${queue.length > 1 ? 's' : ''} waiting to be sent. ` : '';
+  if (syncing) return `<div class="sync">Syncing with the sheet…</div>`;
+  if (lastSyncError) return `<div class="sync" style="color:${C.amber}">${esc(waiting + lastSyncError)} <button class="ghost" onclick="sync()">Retry</button></div>`;
+  return waiting ? `<div class="sync">${esc(waiting)}</div>` : '';
+}
+
+function viewMonth(m) {
+  const pace = paceOf(m), monthly = cats('monthly');
+  const limits = monthly.reduce((s, c) => s + catLimit(c, m), 0);
+  const spent = monthly.reduce((s, c) => s + spentCat(c.name, m), 0);
+  const left = limits - spent, dleft = daysIn(m) - (m === curMonth() ? new Date().getDate() : 0);
+  const goal = savingGoal(m), saved = sum(entriesIn(m, 'saving'));
+  const income = sum(entriesIn(m, 'income'));
+  const paceNote = m !== curMonth() ? (m < curMonth() ? (left >= 0 ? `Finished ${eur(left)} under the limits.` : `Finished ${eur(-left)} over the limits.`) : 'This month has not started yet.')
+    : left < 0 ? `You are ${eur(-left)} over your day-to-day limits.` : `About ${eur(left / Math.max(1, dleft))} a day for the next ${dleft} days keeps you on track.`;
+  const rows = monthly.map((c) => {
+    const l = catLimit(c, m), s = spentCat(c.name, m), t = tone(s, l, pace);
+    const warn = s > l ? `Over by ${eur(s - l)}.` : (t === C.amber ? `${eur(l - s)} left for ${dleft} days` : '');
+    return `<a class="cat" href="#cat/${encodeURIComponent(c.name)}/${m}"><div class="row"><span style="font-size:15px;font-weight:500">${esc(c.name)}</span><span class="nums"><b style="color:${t}">${eur(s)}</b><span class="muted"> / ${eur(l).slice(2)}</span></span></div>${bar(s, l, t, pace)}${warn ? `<span class="warn" style="color:${t}">${esc(warn)}</span>` : ''}</a>`;
+  }).join('');
+  const latest = (data.entries || []).slice().sort((a, b) => String(b.date + b.savedAt).localeCompare(String(a.date + a.savedAt))).slice(0, 8);
+  return `
+  <div class="row"><div><div class="small muted">${m === curMonth() ? `Day ${new Date().getDate()} of ${daysIn(m)}` : ''}</div><h1>${monthName(m)}</h1></div>
+    <div class="row" style="gap:6px"><a class="ghost" style="display:flex;align-items:center" href="#month/${addMonths(m, -1)}" aria-label="Previous month">‹</a><a class="ghost" style="display:flex;align-items:center" href="#month/${addMonths(m, 1)}" aria-label="Next month">›</a></div></div>
+  ${syncLine()}
+  <div class="grid2"><div>
+  <div class="hero"><span class="lbl">Left to spend on day-to-day things</span>
+    <div><span class="big" style="color:${left < 0 ? '#FFB4A8' : '#fff'}">${eur(left)}</span><span class="of">of ${eur(limits)}</span></div>
+    ${bar(spent, limits, '#7FD1C4', pace)}<span class="note">${esc(paceNote)}</span></div>
+  <a class="card row" href="#goals" style="margin-top:12px;color:var(--ink)"><div><div class="tiny muted">Saved this month</div><div style="font-size:16px;font-weight:600">${eur(saved)} of ${eur(goal)} goal</div></div>
+    ${saved >= goal && goal > 0 ? '<span class="chip">Goal reached</span>' : `<span class="chip" style="background:#F2EFE7;color:var(--muted)">${eur(Math.max(0, goal - saved))} to go</span>`}</a>
+  <div class="row tiny muted" style="margin-top:14px"><span>Categories you log</span><a href="#limits/${m}" style="font-weight:600">Edit limits</a></div>
+  ${rows}
+  <div class="row small muted" style="padding:10px 0"><span>Fixed bills, counted automatically</span><span>${eur(fixedMonthly(m))} a month</span></div>
+  <div class="row small muted" style="padding:0 0 10px"><span>Income logged this month</span><span class="inc">${eur(income)}</span></div>
+  </div><div>
+  <h2>Latest entries</h2>${latest.length ? latest.map(entryRow).join('') : '<div class="empty">Nothing logged yet. Press + to log your first spend.</div>'}
+  </div></div>`;
+}
+function entryRow(e) {
+  const sign = e.type === 'income' ? '+ ' : e.type === 'saving' ? '→ ' : '';
+  const amt = e.currency === 'GBP' ? `£ ${Number(e.amount).toFixed(2)}` : eur(e.amount, true);
+  const d = new Date(e.date + 'T12:00:00');
+  return `<button class="entry" onclick="editEntry('${esc(e.id)}')"><div><div class="what">${esc(e.note || e.category)}</div><div class="tiny muted">${esc(e.category)} · ${d.getDate()} ${MONTHS[d.getMonth()].slice(0, 3)} · ${esc(e.account)}</div></div><span class="amt ${e.type === 'spend' ? '' : 'inc'}">${sign}${amt}</span></button>`;
+}
+
+function viewAdd() {
+  if (!draft) draft = newDraft('spend');
+  const d = draft, isEdit = !!d.existing;
+  const kinds = d.type === 'spend' ? [...cats('monthly'), ...cats('yearly')] : cats(d.type);
+  if (!kinds.find((c) => c.name === d.category)) d.category = kinds.length ? kinds[0].name : '';
+  const acc = (data.accounts || []).find((a) => a.name === d.account) || { currency: 'EUR' };
+  const cur = acc.currency === 'GBP' ? 'GBP' : 'EUR';
+  const v = parseFloat(d.amt || '0') || 0, ve = toEur(v, cur);
+  let hint = '', hintColor = C.teal;
+  const cat = kinds.find((c) => c.name === d.category);
+  if (d.type === 'spend' && cat) {
+    const m = monthOf(d.date), yearly = cat.kind === 'yearly';
+    const lim = yearly ? catLimit(cat, m) : catLimit(cat, m);
+    const already = yearly ? spentCatYear(cat.name, m.slice(0, 4)) : spentCat(cat.name, m);
+    const before = isEdit && d.existing.category === cat.name ? Number(d.existing.eur) : 0;
+    const after = lim - (already - before) - ve;
+    hint = after >= 0 ? `${eur(after)} left in ${cat.name} ${yearly ? 'this year' : 'this month'} after this` : `This puts ${cat.name} ${eur(-after)} over its limit`;
+    if (after < 0) hintColor = C.red;
+  } else if (d.type === 'income') hint = `Adds ${eur(ve, true)} to this month's income`;
+  else hint = `Counts towards this month's saving goal`;
+  if (cur === 'GBP') hint += ` (about ${eur(ve, true)})`;
+  const keys = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '0', 'del'];
+  return `
+  <div class="row"><a href="#month" onclick="draft=null" style="min-height:44px;display:flex;align-items:center">Cancel</a>
+    <div class="seg">${['spend', 'income', 'saving'].map((t) => `<button class="${d.type === t ? 'on' : ''}" onclick="setType('${t}')">${{ spend: 'Spending', income: 'Income', saving: 'Saving' }[t]}</button>`).join('')}</div>
+    <span style="min-width:44px"></span></div>
+  <div class="amount" style="color:${d.type === 'spend' ? 'var(--ink)' : C.teal}">${d.type === 'income' ? '+ ' : ''}${cur === 'GBP' ? '£' : '€'} ${esc(d.amt || '0')}</div>
+  <div class="hint" style="color:${hintColor}">${esc(hint)}</div>
+  <h2 class="tiny muted" style="font-weight:400">${d.type === 'spend' ? 'Category' : d.type === 'income' ? 'Kind of income' : 'Where to'}</h2>
+  <div class="chips">${kinds.map((c) => `<button class="${c.name === d.category ? 'on' : ''}" onclick='setCat(${JSON.stringify(c.name)})'>${esc(c.name)}</button>`).join('')}</div>
+  <div class="row" style="margin-top:12px;align-items:flex-end">
+    <label class="field" style="flex:1">Note (optional)<input id="note" value="${esc(d.note)}" placeholder="e.g. Lidl weekly shop" oninput="draft.note=this.value"></label>
+    <label class="field" style="width:130px">Account<select onchange="draft.account=this.value;render()">${(data.accounts || []).map((a) => `<option ${a.name === d.account ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label></div>
+  <label class="field" style="margin-top:10px">Date<input type="date" value="${esc(d.date)}" onchange="draft.date=this.value;render()"></label>
+  <div class="keys">${keys.map((k) => `<button onclick="press('${k}')" aria-label="${k === 'del' ? 'Delete' : k}">${k === 'del' ? '⌫' : k}</button>`).join('')}</div>
+  <button class="primary" ${v > 0 && d.category ? '' : 'disabled'} onclick="saveDraft()">${isEdit ? 'Save changes' : 'Save'}</button>
+  ${isEdit ? `<button class="ghost danger" style="width:100%;margin-top:10px;min-height:48px" onclick="deleteDraft()">Delete this entry</button>` : ''}`;
+}
+function newDraft(type) { const accs = data.accounts || []; return { type, amt: '', category: '', note: '', account: accs.length ? accs[0].name : '', date: today() }; }
+function setType(t) { draft.type = t; draft.category = ''; render(); }
+function setCat(n) { draft.category = n; render(); }
+function press(k) {
+  let a = draft.amt || '';
+  if (k === 'del') a = a.slice(0, -1);
+  else if (k === '.') { if (!a.includes('.')) a = (a || '0') + '.'; }
+  else if (!(a.includes('.') && a.split('.')[1].length >= 2)) a = (a === '0' ? '' : a) + k;
+  draft.amt = a; render();
+}
+function saveDraft() {
+  const d = draft, acc = (data.accounts || []).find((a) => a.name === d.account) || { currency: 'EUR' };
+  const cur = acc.currency === 'GBP' ? 'GBP' : 'EUR', v = parseFloat(d.amt);
+  if (!(v > 0)) return;
+  const entry = { id: d.existing ? d.existing.id : uid(), date: d.date, type: d.type, category: d.category, amount: v, currency: cur, eur: Math.round(toEur(v, cur) * 100) / 100, account: d.account, note: d.note || '', savedAt: new Date().toISOString() };
+  queueOp({ type: d.existing ? 'updateEntry' : 'addEntry', entry });
+  draft = null; toast(d.existing ? 'Changes saved' : 'Saved. Limits updated.'); location.hash = '#month';
+}
+function editEntry(id) {
+  const e = data.entries.find((x) => x.id === id); if (!e) return;
+  draft = { type: e.type, amt: String(e.amount), category: e.category, note: e.note, account: e.account, date: e.date, existing: e };
+  location.hash = '#add'; render();
+}
+function deleteDraft() { queueOp({ type: 'deleteEntry', id: draft.existing.id }); draft = null; toast('Entry deleted'); location.hash = '#month'; }
+
+function viewCat(name, m) {
+  const c = (data.categories || []).find((x) => x.name === name); if (!c) return '<div class="empty">Category not found.</div>';
+  const y = m.slice(0, 4), yearly = c.kind === 'yearly';
+  const l = catLimit(c, m), s = spentCat(name, m), sy = spentCatYear(name, y);
+  const ylim = yearly ? l : Array.from({ length: 12 }, (_, i) => catLimit(c, y + '-' + pad(i + 1))).reduce((a, b) => a + b, 0);
+  const hist = Array.from({ length: 6 }, (_, i) => addMonths(m, i - 5)).map((mm) => ({ mm, v: spentCat(name, mm), l: catLimit(c, mm) }));
+  const max = Math.max(1, ...hist.map((h) => Math.max(h.v, h.l)));
+  const list = (yearly ? entriesInYear(y, 'spend') : entriesIn(m, 'spend')).filter((e) => e.category === name).sort((a, b) => String(b.date).localeCompare(String(a.date)));
+  return `
+  <a href="#month/${m}" style="min-height:44px;display:flex;align-items:center">‹ ${MONTHS[Number(m.slice(5)) - 1]}</a>
+  <div class="row"><div><h1>${esc(name)}</h1><div class="small muted">${esc(c.covers)}</div></div><a class="ghost" style="display:flex;align-items:center" href="#limits/${m}">Edit limit</a></div>
+  <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:14px">
+    ${yearly ? '' : `<div class="card"><div class="tiny muted">This month</div><div style="font-size:20px;font-weight:700;color:${tone(s, l, paceOf(m))}">${eur(s)} <span class="small muted" style="font-weight:500">/ ${eur(l).slice(2)}</span></div>${bar(s, l, tone(s, l, paceOf(m)))}</div>`}
+    <div class="card"><div class="tiny muted">This year</div><div style="font-size:20px;font-weight:700;color:${tone(sy, ylim, 0.5)}">${eur(sy)} <span class="small muted" style="font-weight:500">/ ${eur(ylim).slice(2)}</span></div>${bar(sy, ylim, tone(sy, ylim, 1))}</div>
+  </div>
+  ${yearly ? '' : `<div class="card" style="margin-top:12px"><div class="tiny muted" style="margin-bottom:8px">Last 6 months (grey line = limit)</div>
+    <div style="display:grid;grid-template-columns:repeat(6,1fr);gap:8px;align-items:end;height:90px">${hist.map((h) => `<div style="position:relative;height:90px;display:flex;align-items:flex-end"><div style="width:100%;height:${Math.round(h.v / max * 90)}px;background:${h.v > h.l ? '#D9A374' : '#7FB8AF'};border-radius:6px 6px 0 0"></div><div style="position:absolute;left:0;right:0;bottom:${Math.round(h.l / max * 90)}px;border-top:2px dashed #9AA3A5"></div></div>`).join('')}</div>
+    <div style="display:grid;grid-template-columns:repeat(6,1fr);gap:8px;text-align:center" class="tiny muted">${hist.map((h) => `<span><b style="color:var(--ink)">${eur(h.v)}</b><br>${MONTHS[Number(h.mm.slice(5)) - 1].slice(0, 3)}</span>`).join('')}</div></div>`}
+  <h2>${yearly ? 'Entries this year' : 'Entries this month'}</h2>
+  ${list.length ? list.map(entryRow).join('') : '<div class="empty">No entries yet.</div>'}`;
+}
+
+function viewYear(y) {
+  const months = Array.from({ length: 12 }, (_, i) => y + '-' + pad(i + 1));
+  const goals = months.map(savingGoal), saved = months.map((m) => sum(entriesIn(m, 'saving')));
+  const maxv = Math.max(1, ...goals, ...saved);
+  const totalGoal = goals.reduce((a, b) => a + b, 0), totalSaved = saved.reduce((a, b) => a + b, 0);
+  const m = y === curMonth().slice(0, 4) ? curMonth() : y + '-12';
+  const yp = y === curMonth().slice(0, 4) ? (new Date().getMonth() + new Date().getDate() / 31) / 12 : (y < curMonth() ? 1 : 0);
+  const yearlyRows = cats('yearly').map((c) => { const l = catLimit(c, m), s = spentCatYear(c.name, y), t = tone(s, l, yp); return `<a class="cat" href="#cat/${encodeURIComponent(c.name)}/${m}"><div class="row"><span style="font-size:15px;font-weight:500">${esc(c.name)}</span><span class="nums"><b style="color:${t}">${eur(s)}</b><span class="muted"> / ${eur(l).slice(2)}</span></span></div>${bar(s, l, t, yp)}</a>`; }).join('');
+  const monthlyRows = cats('monthly').map((c) => { const l = months.reduce((a, mm) => a + catLimit(c, mm), 0), s = spentCatYear(c.name, y), t = tone(s, l, yp); return `<div class="cat"><div class="row"><span style="font-size:15px;font-weight:500">${esc(c.name)}</span><span class="nums"><b style="color:${t}">${eur(s)}</b><span class="muted"> / ${eur(l).slice(2)}</span></span></div>${bar(s, l, t, yp)}</div>`; }).join('');
+  return `
+  <div class="row"><h1>${y}</h1><div class="row" style="gap:6px"><a class="ghost" style="display:flex;align-items:center" href="#year/${Number(y) - 1}" aria-label="Previous year">‹</a><a class="ghost" style="display:flex;align-items:center" href="#year/${Number(y) + 1}" aria-label="Next year">›</a></div></div>
+  ${syncLine()}
+  <div class="grid2"><div>
+  <div class="card" style="margin-top:12px"><div class="row"><b style="font-size:14px">Saved each month</b><span class="tiny muted">${eur(totalSaved)} of ${eur(totalGoal)}</span></div>
+    <div style="display:grid;grid-template-columns:repeat(12,1fr);gap:4px;align-items:end;height:70px;margin-top:10px">${months.map((mm, i) => `<div style="position:relative;height:70px;display:flex;align-items:flex-end"><div style="width:100%;height:${Math.round(saved[i] / maxv * 66)}px;background:${C.teal};border-radius:4px 4px 0 0"></div><div style="position:absolute;left:0;right:0;bottom:0;height:${Math.round(goals[i] / maxv * 66)}px;border:1.5px dashed #9AA3A5;border-bottom:0;border-radius:4px 4px 0 0"></div></div>`).join('')}</div>
+    <div style="display:grid;grid-template-columns:repeat(12,1fr);gap:4px;text-align:center;font-size:10px" class="muted">${MONTHS.map((n) => `<span>${n[0]}</span>`).join('')}</div>
+    <div class="tiny muted" style="margin-top:6px">Dashed outline = saving goal. Filled = what you logged as saved.</div></div>
+  <h2>Yearly budgets</h2>${yearlyRows}
+  </div><div>
+  <h2>Day-to-day categories this year</h2>${monthlyRows}
+  </div></div>`;
+}
+
+function viewGoals() {
+  const m = curMonth(), goal = savingGoal(m), saved = sum(entriesIn(m, 'saving'));
+  const next = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map((i) => addMonths(m, i)).find((mm) => savingGoal(mm) !== goal);
+  const goals = (data.goals || []).map((g) => { const t = Number(g.target) || 0, c = Number(g.current) || 0; return `<div class="card" style="margin-top:10px"><div class="row"><b style="font-size:15px">${esc(g.name)}</b><span class="small muted">${eur(c)} / ${eur(t).slice(2)}</span></div><div style="margin:8px 0 6px">${bar(c, t, C.teal)}</div><div class="tiny muted">${esc(g.note)}</div></div>`; }).join('');
+  return `
+  <div class="small muted">From your savings and retirement plan</div><h1>Saving goals</h1>
+  <div class="hero"><div class="row"><span class="lbl">Monthly saving, ${MONTHS[Number(m.slice(5)) - 1]}</span><a href="#limits/${m}" style="color:#fff;font-size:13px;font-weight:600;text-decoration:underline">Change goal</a></div>
+    <div><span class="big">${eur(saved)}</span><span class="of">of ${eur(goal)}</span></div>
+    <span class="note">${next ? `The goal changes to ${eur(savingGoal(next))} in ${monthName(next)}.` : ''} Log a transfer to savings with the Saving switch on the + screen.</span></div>
+  ${goals}
+  <div class="tiny muted" style="margin-top:10px">Targets and current amounts are kept in the Goals tab of the sheet.</div>`;
+}
+
+function viewLimits(m) {
+  const monthly = cats('monthly'), yearly = cats('yearly');
+  if (!limitDraft || limitDraft.m !== m) {
+    limitDraft = { m, scope: 'month', vals: {}, base: {} };
+    [...monthly, ...yearly].forEach((c) => { limitDraft.vals[c.name] = limitDraft.base[c.name] = catLimit(c, m); });
+    limitDraft.vals['Saving goal'] = limitDraft.base['Saving goal'] = savingGoal(m);
+  }
+  const L = limitDraft;
+  const total = monthly.reduce((s, c) => s + L.vals[c.name], 0), sv = L.vals['Saving goal'];
+  const avail = available(m), free = Math.round(avail - total - sv);
+  const changed = Object.keys(L.vals).filter((k) => L.vals[k] !== L.base[k]);
+  const row = (n, spentTxt, step) => `<div class="row" style="padding:6px 0;border-bottom:1px solid var(--line)"><div><div style="font-size:15px;font-weight:500">${esc(n)}</div><div class="tiny" style="color:${L.vals[n] !== L.base[n] ? C.teal : C.grey}">${esc(spentTxt)}${L.vals[n] !== L.base[n] ? ', was ' + eur(L.base[n]) : ''}</div></div>
+    <div class="row" style="gap:6px"><button class="step" onclick='bump(${JSON.stringify(n)},${-step})' aria-label="Lower ${esc(n)}">−</button><span class="limval">${eur(L.vals[n])}</span><button class="step" onclick='bump(${JSON.stringify(n)},${step})' aria-label="Raise ${esc(n)}">+</button></div></div>`;
+  let box;
+  if (free < 0) box = `<div class="box bad"><b>${eur(-free)} more than you have</b><br>Day-to-day limits (${eur(total)}) plus saving (${eur(sv)}) are more than the ${eur(avail)} left after fixed bills and the irregular-costs pot. <br><button class="ghost" style="margin-top:8px" onclick="bump('Saving goal',${free})">Lower saving to ${eur(sv + free)}</button></div>`;
+  else if (free > 0) box = `<div class="box ok"><b>${eur(free)} not assigned yet</b><br>Put it in savings, or leave it as spare room.<br><button class="ghost" style="margin-top:8px" onclick="bump('Saving goal',${free})">Add ${eur(free)} to saving</button></div>`;
+  else box = `<div class="box ok"><b>Everything is assigned</b><br>Limits and saving use exactly the ${eur(avail)} left after fixed bills and the pot.</div>`;
+  return `
+  <div class="row"><a href="#month/${m}" onclick="limitDraft=null" style="min-height:44px;display:flex;align-items:center">Cancel</a><b>Limits and saving</b><span style="min-width:44px"></span></div>
+  <div class="seg" style="display:grid;grid-template-columns:1fr 1fr;border-radius:12px;margin-top:8px"><button class="${L.scope === 'month' ? 'on' : ''}" style="border-radius:10px;justify-content:center" onclick="limitDraft.scope='month';render()">For ${MONTHS[Number(m.slice(5)) - 1]} only</button><button class="${L.scope === 'on' ? 'on' : ''}" style="border-radius:10px;justify-content:center" onclick="limitDraft.scope='on';render()">From now on</button></div>
+  <div class="hero" style="padding:10px 14px"><div class="row"><div><div style="font-weight:600">Saving goal</div><div class="tiny" style="color:#B9D6D2">${eur(sv)} a month${L.vals['Saving goal'] !== L.base['Saving goal'] ? ', was ' + eur(L.base['Saving goal']) : ''}</div></div>
+    <div class="row" style="gap:6px"><button class="step" style="background:#2A5552;border:0;color:#fff" onclick="bump('Saving goal',-50)" aria-label="Lower saving goal">−</button><span class="limval">${eur(sv)}</span><button class="step" style="background:#2A5552;border:0;color:#fff" onclick="bump('Saving goal',50)" aria-label="Raise saving goal">+</button></div></div></div>
+  <h2>Monthly limits</h2>${monthly.map((c) => row(c.name, eur(spentCat(c.name, m)) + ' spent', 10)).join('')}
+  <h2>Yearly budgets</h2>${yearly.map((c) => row(c.name, eur(spentCatYear(c.name, m.slice(0, 4))) + ' spent this year', 50)).join('')}
+  ${box}
+  ${L.scope === 'on' ? '<div class="tiny muted" style="margin-top:8px">Changes planned for later months, such as the saving steps from your plan, still apply from their own start month.</div>' : ''}
+  <button class="primary" ${changed.length ? '' : 'disabled'} onclick="saveLimits()">Save ${changed.length ? changed.length + ' change' + (changed.length > 1 ? 's' : '') : 'limits'}</button>`;
+}
+function bump(n, d) { limitDraft.vals[n] = Math.max(0, Math.round(limitDraft.vals[n] + d)); render(); }
+function saveLimits() {
+  const L = limitDraft;
+  Object.keys(L.vals).filter((k) => L.vals[k] !== L.base[k]).forEach((k) => queueOp({ type: 'addChange', change: { id: uid(), what: k, amount: L.vals[k], from: L.m, until: L.scope === 'month' ? L.m : '', note: 'Set in the app' } }));
+  const m = L.m; limitDraft = null; toast('Limits saved'); location.hash = '#month/' + m;
+}
+
+function viewHistory(m) {
+  const list = entriesIn(m).sort((a, b) => String(b.date + b.savedAt).localeCompare(String(a.date + a.savedAt)));
+  return `<div class="row"><h1>History</h1><div class="row" style="gap:6px"><a class="ghost" style="display:flex;align-items:center" href="#history/${addMonths(m, -1)}" aria-label="Previous month">‹</a><a class="ghost" style="display:flex;align-items:center" href="#history/${addMonths(m, 1)}" aria-label="Next month">›</a></div></div>
+  <div class="small muted" style="margin:4px 0 8px">${monthName(m)} · tap an entry to change or delete it</div>${syncLine()}
+  ${list.length ? list.map(entryRow).join('') : '<div class="empty">Nothing logged this month.</div>'}
+  <h2 style="margin-top:28px">Settings</h2><a class="ghost" style="display:inline-flex;align-items:center" href="#setup">Sheet connection</a>`;
+}
+
+function viewSetup() {
+  return `<h1>Connect to your sheet</h1>
+  <p class="small muted" style="line-height:1.5">Paste the web app address from Apps Script (it ends in /exec) and your secret key. Both stay on this device only.</p>
+  <label class="field">Web app address<input id="url" value="${esc(cfg.url)}" placeholder="https://script.google.com/macros/s/…/exec"></label>
+  <label class="field" style="margin-top:10px">Secret key<input id="key" value="${esc(cfg.key)}" autocomplete="off"></label>
+  <button class="primary" onclick="saveSetup()">Connect</button>
+  ${lastSyncError ? `<p class="small" style="color:${C.red}">${esc(lastSyncError)}</p>` : ''}`;
+}
+async function saveSetup() {
+  cfg = { url: document.getElementById('url').value.trim(), key: document.getElementById('key').value.trim() };
+  save(LS.cfg, cfg);
+  await sync();
+  if (!lastSyncError && data) { toast('Connected'); location.hash = '#month'; }
+}
+
+/* ---------- Router ---------- */
+function render() {
+  const app = document.getElementById('app');
+  const [route, a, b] = location.hash.replace(/^#/, '').split('/').map(decodeURIComponent);
+  const tab = document.getElementById('tabbar');
+  document.querySelectorAll('.tabbar [data-tab]').forEach((el) => el.classList.toggle('on', el.dataset.tab === (route || 'month')));
+  if (!cfg.url || !cfg.key || route === 'setup') { tab.style.display = cfg.url ? '' : 'none'; app.innerHTML = viewSetup(); return; }
+  if (!data) { app.innerHTML = `<div class="empty">Loading your sheet…</div>${syncLine()}`; return; }
+  tab.style.display = route === 'add' || route === 'limits' ? 'none' : '';
+  const focused = document.activeElement && document.activeElement.id === 'note';
+  if (route === 'add') app.innerHTML = viewAdd();
+  else if (route === 'cat') app.innerHTML = viewCat(a, b || curMonth());
+  else if (route === 'year') app.innerHTML = viewYear(a || curMonth().slice(0, 4));
+  else if (route === 'goals') app.innerHTML = viewGoals();
+  else if (route === 'limits') app.innerHTML = viewLimits(a || curMonth());
+  else if (route === 'history') app.innerHTML = viewHistory(a || curMonth());
+  else app.innerHTML = viewMonth(a || curMonth());
+  if (focused) { const n = document.getElementById('note'); if (n) { n.focus(); n.setSelectionRange(n.value.length, n.value.length); } }
+}
+window.addEventListener('hashchange', () => { if (location.hash !== '#add') draft = draft && draft.existing ? draft : null; render(); window.scrollTo(0, 0); });
+window.addEventListener('online', sync);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') sync(); });
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+data = applyQueue(serverData());
+render();
+sync();
