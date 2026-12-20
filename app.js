@@ -28,17 +28,29 @@ function addMonths(m, n) { const d = new Date(Number(m.slice(0, 4)), Number(m.sl
 function toast(msg) { const t = document.getElementById('toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('show'), 2200); }
 
 /* ---------- Server ---------- */
-async function apiGet() {
-  const r = await fetch(cfg.url + '?key=' + encodeURIComponent(cfg.key), { redirect: 'follow' });
-  const j = await r.json();
-  if (!j.ok) throw new Error(j.error || 'server error');
+/** Reads the web app's answer and turns the common setup problems into plain explanations. */
+async function readReply(r) {
+  const text = await r.text();
+  let j;
+  try { j = JSON.parse(text); } catch (e) {
+    throw new Error('the address answered with a web page instead of data. Check that it is the web app address ending in /exec, and that the deployment\'s "Who has access" is set to "Anyone"');
+  }
+  if (!j.ok) throw new Error(j.error === 'bad key' ? 'the secret key does not match the one in Apps Script' : (j.error || 'server error'));
   return j.data;
 }
+async function call(url, opts) {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), 30000);
+  try { return await readReply(await fetch(url, Object.assign({ redirect: 'follow', signal: ctl.signal }, opts))); }
+  catch (e) {
+    if (e.name === 'AbortError') throw new Error('no answer after 30 seconds');
+    if (e instanceof TypeError) throw new Error('the browser could not reach the address (' + e.message + '). Check the address, and that "Who has access" is "Anyone"');
+    throw e;
+  } finally { clearTimeout(t); }
+}
+async function apiGet() { return call(cfg.url + '?key=' + encodeURIComponent(cfg.key)); }
 async function apiPost(ops) {
-  const r = await fetch(cfg.url, { method: 'POST', redirect: 'follow', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ key: cfg.key, ops }) });
-  const j = await r.json();
-  if (!j.ok) throw new Error(j.error || 'server error');
-  return j.data;
+  return call(cfg.url, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ key: cfg.key, ops }) });
 }
 async function sync() {
   if (!cfg.url || !cfg.key || syncing) return;
@@ -52,7 +64,7 @@ async function sync() {
     } else fresh = await apiGet();
     data = applyQueue(fresh); save(LS.data, fresh);
     lastSyncError = '';
-  } catch (e) { lastSyncError = navigator.onLine ? 'Could not reach the sheet (' + e.message + ')' : 'Offline. Changes are saved on this device.'; }
+  } catch (e) { lastSyncError = navigator.onLine ? 'Could not reach the sheet: ' + e.message + '.' : 'Offline. Changes are saved on this device.'; }
   syncing = false; render();
 }
 function serverData() { return load(LS.data, null); }
@@ -321,12 +333,17 @@ function viewSetup() {
   <p class="small muted" style="line-height:1.5">Paste the web app address from Apps Script (it ends in /exec) and your secret key. Both stay on this device only.</p>
   <label class="field">Web app address<input id="url" value="${esc(cfg.url)}" placeholder="https://script.google.com/macros/s/…/exec"></label>
   <label class="field" style="margin-top:10px">Secret key<input id="key" value="${esc(cfg.key)}" autocomplete="off"></label>
-  <button class="primary" onclick="saveSetup()">Connect</button>
-  ${lastSyncError ? `<p class="small" style="color:${C.red}">${esc(lastSyncError)}</p>` : ''}`;
+  <button class="primary" id="connect" onclick="saveSetup()" ${syncing ? 'disabled' : ''}>${syncing ? 'Connecting…' : 'Connect'}</button>
+  ${lastSyncError ? `<p class="small" style="color:${C.red};line-height:1.5">${esc(lastSyncError)}</p>` : ''}`;
 }
 async function saveSetup() {
-  cfg = { url: document.getElementById('url').value.trim(), key: document.getElementById('key').value.trim() };
-  save(LS.cfg, cfg);
+  const url = document.getElementById('url').value.trim(), key = document.getElementById('key').value.trim();
+  if (!/^https:\/\/script\.google\.com\/.+\/exec$/.test(url)) { lastSyncError = 'The web app address should start with https://script.google.com/ and end in /exec.'; render(); return; }
+  if (!key) { lastSyncError = 'Please paste your secret key.'; render(); return; }
+  cfg = { url, key }; save(LS.cfg, cfg);
+  lastSyncError = '';
+  // Stay on this screen while connecting, so any problem is shown right here.
+  if (location.hash !== '#setup') { history.replaceState(null, '', '#setup'); }
   await sync();
   if (!lastSyncError && data) { toast('Connected'); location.hash = '#month'; }
 }
