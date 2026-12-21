@@ -23,6 +23,7 @@ function pad(n) { return String(n).padStart(2, '0'); }
 function today() { const d = new Date(); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
 function monthOf(dateStr) { return String(dateStr).slice(0, 7); }
 function curMonth() { return today().slice(0, 7); }
+function niceDate(d) { d = String(d); return /^\d{4}-\d{2}-\d{2}$/.test(d) ? Number(d.slice(8)) + ' ' + MONTHS[Number(d.slice(5, 7)) - 1].slice(0, 3) + ' ' + d.slice(0, 4) : d; }
 function monthName(m) { return MONTHS[Number(m.slice(5, 7)) - 1] + ' ' + m.slice(0, 4); }
 function daysIn(m) { return new Date(Number(m.slice(0, 4)), Number(m.slice(5, 7)), 0).getDate(); }
 function addMonths(m, n) { const d = new Date(Number(m.slice(0, 4)), Number(m.slice(5, 7)) - 1 + n, 1); return d.getFullYear() + '-' + pad(d.getMonth() + 1); }
@@ -36,6 +37,7 @@ async function readReply(r) {
   try { j = JSON.parse(text); } catch (e) {
     throw new Error('the address answered with a web page instead of data. Check that it is the web app address ending in /exec, and that the deployment\'s "Who has access" is set to "Anyone"');
   }
+  if (j.ok && (j.results || []).some((x) => x && x.ok === false && x.error === 'unknown op')) throw new Error('the Apps Script in your sheet is an older version and does not know this change yet. Your change is kept on this device. Update the script as described in the chat, then press Retry');
   if (!j.ok) throw new Error(j.error === 'bad key' ? 'the secret key does not match the one in Apps Script' : (j.error || 'server error'));
   return j.data;
 }
@@ -77,6 +79,9 @@ function applyQueue(base) {
     if (op.type === 'addEntry' || op.type === 'updateEntry') { d.entries = d.entries.filter((e) => e.id !== op.entry.id); d.entries.push(op.entry); }
     else if (op.type === 'deleteEntry') d.entries = d.entries.filter((e) => e.id !== op.id);
     else if (op.type === 'addChange') d.changes.push(op.change);
+    else if (op.type === 'setFixed') d.fixed = applyFixedOp(d.fixed || [], op.fixed);
+    else if (op.type === 'addMortgage') { d.mortgage = (d.mortgage || []).filter((x) => x.id !== op.row.id); d.mortgage.push(op.row); }
+    else if (op.type === 'deleteMortgage') d.mortgage = (d.mortgage || []).filter((x) => String(x.id) !== String(op.id));
   }
   return d;
 }
@@ -152,7 +157,7 @@ function viewMonth(m) {
     ${saved >= goal && goal > 0 ? '<span class="chip">Goal reached</span>' : `<span class="chip" style="background:#F2EFE7;color:var(--muted)">${eur(Math.max(0, goal - saved))} to go</span>`}</a>
   <div class="row tiny muted" style="margin-top:14px"><span>Categories you log</span><a href="#limits/${m}" style="font-weight:600">Edit limits</a></div>
   ${rows}
-  <div class="row small muted" style="padding:10px 0"><span>Fixed bills, counted automatically</span><span>${eur(fixedMonthly(m))} a month</span></div>
+  <a class="row small" style="padding:10px 0;color:var(--muted)" href="#bills/${m}"><span>Fixed bills, counted automatically <span style="color:var(--teal-d);font-weight:600">· See and edit</span></span><span>${eur(fixedMonthly(m))} a month</span></a>
   <div class="row small muted" style="padding:0 0 10px"><span>Income logged this month</span><span class="inc">${eur(income)}</span></div>
   </div><div>
   <h2>Latest entries</h2>${latest.length ? latest.map(entryRow).join('') : '<div class="empty">Nothing logged yet. Press + to log your first spend.</div>'}
@@ -273,6 +278,10 @@ function viewYear(y) {
   </div></div>`;
 }
 
+function mortgageCard() {
+  const S = mortgageState();
+  return `<a class="card row" href="#mortgage" style="margin-top:10px;color:var(--ink)"><div><b style="font-size:15px">Mortgage</b><div class="tiny muted">${S ? (S.months != null ? 'Paid off around ' + monthName(addMonths(curMonth(), S.months)) : '') : 'Enter the balance to start'}</div></div><span class="row" style="gap:8px"><span class="small">${S ? eur(S.bal) + ' left' : ''}</span><span aria-hidden="true">›</span></span></a>`;
+}
 function viewGoals() {
   const m = curMonth(), goal = savingGoal(m), saved = sum(entriesIn(m, 'saving'));
   const next = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map((i) => addMonths(m, i)).find((mm) => savingGoal(mm) !== goal);
@@ -283,8 +292,174 @@ function viewGoals() {
     <div><span class="big">${eur(saved)}</span><span class="of">of ${eur(goal)}</span></div>
     <span class="note">${next ? `The goal changes to ${eur(savingGoal(next))} in ${monthName(next)}.` : ''} Log a transfer to savings with the Saving switch on the + screen.</span></div>
   ${goals}
+  ${mortgageCard()}
   <div class="tiny muted" style="margin-top:10px">Targets and current amounts are kept in the Goals tab of the sheet.</div>`;
 }
+
+/* ---------- Fixed bills ---------- */
+/** Same rule as the Apps Script: a bill change starts in op.from. Earlier rows of that bill end the month
+ *  before, rows that would start on or after op.from are replaced. A stop just ends the bill. */
+function applyFixedOp(list, op) {
+  if (list.some((f) => f.id && String(f.id) === String(op.id))) return list;
+  const out = [];
+  for (const f of list) {
+    if (f.name !== op.name) { out.push(f); continue; }
+    const from = String(f.from || ''), until = String(f.until || '');
+    if (from && from >= op.from) continue;
+    if (!until || until >= op.from) out.push(Object.assign({}, f, { until: addMonths(op.from, -1) }));
+    else out.push(f);
+  }
+  if (!op.stop) out.push({ name: op.name, amount: Number(op.amount), currency: op.currency, often: op.often, chargeMonth: op.chargeMonth || '', from: op.from, until: op.until || '', note: op.note || '', id: op.id });
+  return out;
+}
+function billLabel(f) {
+  const a = (f.currency === 'GBP' ? '£ ' + Number(f.amount).toLocaleString('en-GB') : eur(f.amount, Number(f.amount) % 1 !== 0));
+  return a + (f.often === 'yearly' ? ' a year' : ' a month');
+}
+function billsActive(m) { return (data.fixed || []).filter((f) => inRange(m, f.from, f.until)); }
+function viewBills(m) {
+  const act = billsActive(m), later = (data.fixed || []).filter((f) => f.from && String(f.from) > m && !act.some((a) => a.name === f.name));
+  const line = (f, extra) => {
+    const ends = f.until ? `until ${monthName(String(f.until))}` : '';
+    const per = f.often === 'yearly' || f.currency === 'GBP' ? `${eur(toEur(Number(f.amount), f.currency) / (f.often === 'yearly' ? 12 : 1))} a month` : '';
+    const sub = [extra, per, f.often === 'yearly' && f.chargeMonth ? 'charged in ' + MONTHS[Number(f.chargeMonth) - 1] : '', ends].filter(Boolean).join(' · ');
+    return `<a class="entry" href="#bill/${encodeURIComponent(f.name)}/${m}"><div><div class="what">${esc(f.name)}</div>${sub ? `<div class="tiny muted">${esc(sub)}</div>` : ''}</div><span class="amt">${esc(billLabel(f))}</span></a>`;
+  };
+  const monthly = act.filter((f) => f.often !== 'yearly'), yearly = act.filter((f) => f.often === 'yearly');
+  return `<div class="row"><div><div class="small muted">Counted automatically every month</div><h1>Fixed bills</h1></div>
+    <div class="row" style="gap:6px"><a class="ghost" style="display:flex;align-items:center" href="#bills/${addMonths(m, -1)}" aria-label="Previous month">‹</a><a class="ghost" style="display:flex;align-items:center" href="#bills/${addMonths(m, 1)}" aria-label="Next month">›</a></div></div>
+  ${syncLine()}
+  <div class="hero"><span class="lbl">${monthName(m)}</span><div><span class="big">${eur(fixedMonthly(m))}</span><span class="of">a month</span></div>
+    <span class="note">Yearly bills are spread over 12 months. Pounds are converted at ${rate()}.</span></div>
+  <h2>Monthly</h2>${monthly.map((f) => line(f)).join('') || '<div class="empty">None.</div>'}
+  <h2>Yearly</h2>${yearly.map((f) => line(f)).join('') || '<div class="empty">None.</div>'}
+  ${later.length ? `<h2>Starting later</h2>${later.map((f) => line(f, 'from ' + monthName(String(f.from)))).join('')}` : ''}
+  <a class="primary" style="display:flex;align-items:center;justify-content:center" href="#bill/new/${m}">Add a bill</a>
+  <div class="tiny muted" style="margin-top:10px">Tap a bill to change its amount from a chosen month, or to stop it. Earlier months keep the old amount.</div>`;
+}
+let billDraft = null;
+function monthOptions(sel, start, n, blank) {
+  let o = blank ? `<option value="" ${!sel ? 'selected' : ''}>${blank}</option>` : '';
+  for (let i = 0; i < n; i++) { const mm = addMonths(start, i); o += `<option value="${mm}" ${mm === sel ? 'selected' : ''}>${monthName(mm)}</option>`; }
+  return o;
+}
+function viewBill(name, m) {
+  const isNew = name === 'new';
+  if (!billDraft || billDraft.key !== name + '/' + m) {
+    const f = isNew ? null : (billsActive(m).find((x) => x.name === name) || (data.fixed || []).filter((x) => x.name === name).slice(-1)[0]);
+    billDraft = { key: name + '/' + m, isNew, name: isNew ? '' : name, amount: f ? String(f.amount) : '', currency: f ? f.currency || 'EUR' : 'EUR', often: f ? f.often || 'monthly' : 'monthly', chargeMonth: f ? String(f.chargeMonth || '') : '', from: m, until: f ? String(f.until || '') : '', note: f ? f.note || '' : '', stopFrom: addMonths(m, 1), err: '' };
+  }
+  const B = billDraft, start = addMonths(m, -12);
+  const untilStart = B.from;
+  return `<div class="row"><a href="#bills/${m}" onclick="billDraft=null" style="min-height:44px;display:flex;align-items:center">Cancel</a><b>${isNew ? 'Add a bill' : esc(B.name)}</b><span style="min-width:44px"></span></div>
+  ${isNew ? `<label class="field" style="margin-top:10px">Name<input value="${esc(B.name)}" oninput="billDraft.name=this.value" placeholder="For example Gym"></label>` : ''}
+  <div class="row" style="gap:10px;margin-top:10px;align-items:flex-end">
+    <label class="field" style="flex:1">Amount<input inputmode="decimal" value="${esc(B.amount)}" oninput="billDraft.amount=this.value"></label>
+    <label class="field" style="width:100px">Currency<select onchange="billDraft.currency=this.value">${['EUR', 'GBP'].map((c) => `<option ${c === B.currency ? 'selected' : ''}>${c}</option>`).join('')}</select></label></div>
+  <div class="row" style="gap:10px;margin-top:10px;align-items:flex-end">
+    <label class="field" style="flex:1">How often<select onchange="billDraft.often=this.value;render()"><option value="monthly" ${B.often !== 'yearly' ? 'selected' : ''}>Every month</option><option value="yearly" ${B.often === 'yearly' ? 'selected' : ''}>Once a year</option></select></label>
+    ${B.often === 'yearly' ? `<label class="field" style="flex:1">Charged in<select onchange="billDraft.chargeMonth=this.value"><option value="">Not sure</option>${MONTHS.map((mn, i) => `<option value="${i + 1}" ${String(i + 1) === B.chargeMonth ? 'selected' : ''}>${mn}</option>`).join('')}</select></label>` : ''}</div>
+  <div class="row" style="gap:10px;margin-top:10px;align-items:flex-end">
+    <label class="field" style="flex:1">${isNew ? 'Starts in' : 'New amount applies from'}<select onchange="billDraft.from=this.value;render()">${monthOptions(B.from, start, 48)}</select></label>
+    <label class="field" style="flex:1">Ends after<select onchange="billDraft.until=this.value">${monthOptions(B.until >= untilStart ? B.until : '', untilStart, 180, 'No end date')}</select></label></div>
+  <label class="field" style="margin-top:10px">Note<input value="${esc(B.note)}" oninput="billDraft.note=this.value"></label>
+  ${B.err ? `<p class="small" style="color:${C.red}">${esc(B.err)}</p>` : ''}
+  <button class="primary" onclick="saveBill()">${isNew ? 'Add bill' : 'Save change'}</button>
+  ${isNew ? '' : `<div class="card" style="margin-top:18px"><b>Stop this bill</b><div class="tiny muted" style="margin:4px 0 8px">For example when a loan is paid off or a subscription is cancelled. Months before keep counting it.</div>
+    <div class="row" style="gap:10px;align-items:flex-end"><label class="field" style="flex:1">Last month it is paid<select onchange="billDraft.stopFrom=addMonths(this.value,1)">${monthOptions(addMonths(B.stopFrom, -1), start, 200)}</select></label>
+    <button class="ghost danger" style="min-height:44px" onclick="stopBill()">Stop bill</button></div></div>`}`;
+}
+function saveBill() {
+  const B = billDraft, amt = Number(String(B.amount).replace(',', '.'));
+  const name = String(B.name).trim();
+  if (!name) { B.err = 'Please give the bill a name.'; return render(); }
+  if (B.isNew && (data.fixed || []).some((f) => f.name.toLowerCase() === name.toLowerCase())) { B.err = 'There is already a bill with this name. Tap it in the list to change it.'; return render(); }
+  if (!(amt >= 0) || String(B.amount).trim() === '') { B.err = 'Please enter the amount as a number.'; return render(); }
+  queueOp({ type: 'setFixed', fixed: { id: uid(), name, amount: amt, currency: B.currency, often: B.often, chargeMonth: B.often === 'yearly' ? B.chargeMonth : '', from: B.from, until: B.until && B.until >= B.from ? B.until : '', note: B.note || 'Set in the app' } });
+  const m = B.key.split('/')[1]; billDraft = null; toast(B.isNew ? 'Bill added' : 'Bill updated'); location.hash = '#bills/' + m;
+}
+function stopBill() {
+  const B = billDraft;
+  queueOp({ type: 'setFixed', fixed: { id: uid(), name: B.name, from: B.stopFrom, stop: true } });
+  const m = B.key.split('/')[1]; billDraft = null; toast('Bill stopped after ' + monthName(addMonths(B.stopFrom, -1))); location.hash = '#bills/' + m;
+}
+
+/* ---------- Mortgage ---------- */
+function mortgageRate() { return setting('mortgage interest', 3) / 100; }
+function payDay() { return Math.min(28, Math.max(1, setting('mortgage payment day', 1))); }
+/** The regular payment in month m: the fixed bill whose name starts with "Mortgage". */
+function mortgagePayment(m) {
+  const bills = (data.fixed || []).filter((f) => /^mortgage/i.test(f.name) && f.often !== 'yearly');
+  const f = bills.find((x) => inRange(m, x.from, x.until)) || bills.filter((x) => String(x.from || '') > m).sort((a, b) => String(a.from).localeCompare(String(b.from)))[0];
+  return f ? toEur(Number(f.amount) || 0, f.currency) : 0;
+}
+/** Estimate: start from the latest balance from the bank, then each monthly payment pays that month's
+ *  interest and the rest reduces the loan; overpayments reduce it directly. */
+function mortgageState() {
+  const log = (data.mortgage || []).slice().sort((a, b) => String(a.date).localeCompare(String(b.date)));
+  const checks = log.filter((r) => /balance/i.test(r.what));
+  if (!checks.length) return null;
+  const chk = checks[checks.length - 1], r = mortgageRate() / 12, t = today();
+  let bal = Number(chk.amount) || 0, interest = 0, principal = 0, over = 0;
+  const events = log.filter((x) => /overpay/i.test(x.what) && String(x.date) > String(chk.date) && String(x.date) <= t).map((x) => ({ date: String(x.date), over: Number(x.amount) || 0 }));
+  for (let mm = addMonths(monthOf(chk.date), 0); mm <= curMonth(); mm = addMonths(mm, 1)) {
+    const d = mm + '-' + pad(payDay());
+    if (d > String(chk.date) && d <= t) events.push({ date: d, pay: mortgagePayment(mm) });
+  }
+  events.sort((a, b) => a.date.localeCompare(b.date) || (a.pay ? -1 : 1));
+  for (const e of events) {
+    if (e.over) { bal -= e.over; over += e.over; continue; }
+    const i = bal * r, p = Math.min(bal, e.pay - i);
+    interest += i; principal += p; bal -= p;
+  }
+  bal = Math.max(0, bal);
+  // Look ahead with the current payment.
+  let fb = bal, months = 0, futureInterest = 0; const pay = mortgagePayment(curMonth());
+  while (fb > 0.5 && months < 600 && pay > fb * r) { const i = fb * r; futureInterest += i; fb -= Math.min(fb, pay - i); months++; }
+  const yearOver = log.filter((x) => /overpay/i.test(x.what) && String(x.date).slice(0, 4) === t.slice(0, 4)).reduce((s, x) => s + (Number(x.amount) || 0), 0);
+  return { chk, bal, interest, principal, over, pay, months: pay > fb * r || fb <= 0.5 ? months : null, futureInterest, yearOver, log };
+}
+let mortDraft = null;
+function viewMortgage() {
+  const S = mortgageState();
+  if (!mortDraft) mortDraft = { what: '', amount: '', date: today(), effect: 'Shorter term', note: '', err: '' };
+  const D = mortDraft;
+  const payoff = S && S.months != null ? addMonths(curMonth(), S.months) : null;
+  const form = D.what ? `<div class="card" style="margin-top:12px"><b>${D.what === 'Overpayment' ? 'Log an overpayment' : 'Enter the balance from your bank'}</b>
+    <div class="row" style="gap:10px;margin-top:8px;align-items:flex-end"><label class="field" style="flex:1">${D.what === 'Overpayment' ? 'Amount paid extra (EUR)' : 'Outstanding balance (EUR)'}<input id="mamt" inputmode="decimal" value="${esc(D.amount)}" oninput="mortDraft.amount=this.value"></label>
+    <label class="field" style="flex:1">Date<input type="date" value="${esc(D.date)}" onchange="mortDraft.date=this.value"></label></div>
+    ${D.what === 'Overpayment' ? `<label class="field" style="margin-top:10px">What the bank does with it<select onchange="mortDraft.effect=this.value">${['Shorter term', 'Lower payment'].map((x) => `<option ${x === D.effect ? 'selected' : ''}>${x}</option>`).join('')}</select></label>
+    <div class="tiny muted" style="margin-top:6px">Any fee the bank charges for paying early is not counted here; you can log it as a spend under Other.</div>` : '<div class="tiny muted" style="margin-top:6px">The estimate restarts from this figure, so it stays accurate. A good habit is to enter it once or twice a year from the bank app.</div>'}
+    <label class="field" style="margin-top:10px">Note<input value="${esc(D.note)}" oninput="mortDraft.note=this.value"></label>
+    ${D.err ? `<p class="small" style="color:${C.red}">${esc(D.err)}</p>` : ''}
+    <div class="row" style="gap:10px"><button class="ghost" style="min-height:54px;margin-top:10px;flex:1" onclick="mortDraft=null;render()">Cancel</button><button class="primary" style="flex:2" onclick="saveMortgage()">Save</button></div></div>` :
+    `<div class="row" style="gap:10px;margin-top:12px"><button class="primary" style="margin-top:0;font-size:15px" onclick="mortDraft.what='Overpayment';render()">Log overpayment</button><button class="ghost" style="min-height:54px;width:100%;font-size:15px" onclick="mortDraft.what='Balance check';render()">Enter bank balance</button></div>`;
+  const list = S ? S.log.slice().reverse().map((x) => `<div class="entry" style="cursor:default"><div><div class="what">${esc(/overpay/i.test(x.what) ? 'Overpayment' : 'Balance from the bank')}</div><div class="tiny muted">${esc(niceDate(x.date))}${/overpay/i.test(x.what) && x.effect ? ' · ' + esc(x.effect) : ''}${x.note ? ' · ' + esc(x.note) : ''}</div></div>
+    <div class="row" style="gap:8px"><span class="amt">${eur(x.amount)}</span>${x.id ? `<button class="ghost danger" style="min-height:36px" onclick='delMortgage(${JSON.stringify(String(x.id))})' aria-label="Delete">Delete</button>` : ''}</div></div>`).join('') : '';
+  return `<div class="small muted">Sabadell mortgage</div><h1>Mortgage</h1>${syncLine()}
+  ${S ? `<div class="hero"><span class="lbl">Still owed today (estimate)</span><div><span class="big">${eur(S.bal)}</span></div>
+    <span class="note">${payoff ? `At ${eur(S.pay, true)} a month it is paid off around ${monthName(payoff)}, with about ${eur(S.futureInterest)} interest still to pay.` : 'Add the monthly mortgage payment as a fixed bill to see when it is paid off.'}</span></div>
+  <div class="card" style="margin-top:12px">
+    <div class="row small"><span class="muted">Last balance from the bank</span><span style="text-align:right">${eur(S.chk.amount)} on ${esc(niceDate(S.chk.date))}</span></div>
+    <div class="row small" style="margin-top:6px"><span class="muted">Paid off since then by regular payments</span><span>${eur(S.principal)}</span></div>
+    <div class="row small" style="margin-top:6px"><span class="muted">Paid off since then by overpayments</span><span>${eur(S.over)}</span></div>
+    <div class="row small" style="margin-top:6px"><span class="muted">Interest paid since then</span><span>${eur(S.interest)}</span></div>
+    <div class="row small" style="margin-top:6px"><span class="muted">Overpaid in ${today().slice(0, 4)}</span><span>${eur(S.yearOver)}</span></div></div>` : '<div class="box bad">Enter the balance from your bank to start tracking.</div>'}
+  ${form}
+  <h2>Log</h2>${list || '<div class="empty">Nothing logged yet.</div>'}
+  <div class="tiny muted" style="margin-top:10px">The balance is an estimate at ${(mortgageRate() * 100).toFixed(2)}% interest, with the payment on day ${payDay()} of each month. Both can be changed in the Settings tab of the sheet. The monthly payment comes from <a href="#bill/Mortgage/${curMonth()}">the Mortgage fixed bill</a>.</div>`;
+}
+function saveMortgage() {
+  const D = mortDraft, amt = Number(String(D.amount).replace(/[\s€]/g, '').replace(',', '.'));
+  if (!(amt > 0)) { D.err = 'Please enter the amount as a number.'; return render(); }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(D.date)) { D.err = 'Please pick a date.'; return render(); }
+  const isOver = D.what === 'Overpayment', effect = D.effect;
+  queueOp({ type: 'addMortgage', row: { id: uid(), date: D.date, what: D.what, amount: amt, effect: isOver ? effect : '', note: D.note || '' } });
+  mortDraft = null;
+  if (isOver && effect === 'Lower payment') { toast('Saved. Now enter the new monthly payment from the bank.'); location.hash = '#bill/Mortgage/' + monthOf(addMonths(curMonth(), 1)); }
+  else { toast('Saved'); render(); }
+}
+function delMortgage(id) { queueOp({ type: 'deleteMortgage', id }); toast('Deleted'); }
 
 function viewLimits(m) {
   const monthly = cats('monthly'), yearly = cats('yearly');
@@ -326,7 +501,7 @@ function viewHistory(m) {
   return `<div class="row"><h1>History</h1><div class="row" style="gap:6px"><a class="ghost" style="display:flex;align-items:center" href="#history/${addMonths(m, -1)}" aria-label="Previous month">‹</a><a class="ghost" style="display:flex;align-items:center" href="#history/${addMonths(m, 1)}" aria-label="Next month">›</a></div></div>
   <div class="small muted" style="margin:4px 0 8px">${monthName(m)} · tap an entry to change or delete it</div>${syncLine()}
   ${list.length ? list.map(entryRow).join('') : '<div class="empty">Nothing logged this month.</div>'}
-  <h2 style="margin-top:28px">Settings</h2><a class="ghost" style="display:inline-flex;align-items:center" href="#setup">Sheet connection</a>`;
+  <h2 style="margin-top:28px">Settings</h2><a class="ghost" style="display:inline-flex;align-items:center" href="#setup">Sheet connection</a> <a class="ghost" style="display:inline-flex;align-items:center" href="#bills/${m}">Fixed bills</a> <a class="ghost" style="display:inline-flex;align-items:center" href="#mortgage">Mortgage</a>`;
 }
 
 function viewSetup() {
@@ -365,16 +540,19 @@ function render() {
   document.querySelectorAll('.tabbar [data-tab]').forEach((el) => el.classList.toggle('on', el.dataset.tab === (route || 'month')));
   if (!cfg.url || !cfg.key || route === 'setup') { tab.style.display = cfg.url ? '' : 'none'; app.innerHTML = viewSetup(); return; }
   if (!data) { app.innerHTML = `<div class="empty">Loading your sheet…</div>${syncLine()}`; return; }
-  tab.style.display = route === 'add' || route === 'limits' ? 'none' : '';
-  const focused = document.activeElement && document.activeElement.id === 'note';
+  tab.style.display = route === 'add' || route === 'limits' || route === 'bill' ? 'none' : '';
+  const ae = document.activeElement, focusId = ae && ae.tagName === 'INPUT' && ae.id ? ae.id : null;
   if (route === 'add') app.innerHTML = viewAdd();
   else if (route === 'cat') app.innerHTML = viewCat(a, b || curMonth());
   else if (route === 'year') app.innerHTML = viewYear(a || curMonth().slice(0, 4));
   else if (route === 'goals') app.innerHTML = viewGoals();
   else if (route === 'limits') app.innerHTML = viewLimits(a || curMonth());
   else if (route === 'history') app.innerHTML = viewHistory(a || curMonth());
+  else if (route === 'bills') app.innerHTML = viewBills(a || curMonth());
+  else if (route === 'bill') app.innerHTML = viewBill(a, b || curMonth());
+  else if (route === 'mortgage') app.innerHTML = viewMortgage();
   else app.innerHTML = viewMonth(a || curMonth());
-  if (focused) { const n = document.getElementById('note'); if (n) { n.focus(); n.setSelectionRange(n.value.length, n.value.length); } }
+  if (focusId) { const n = document.getElementById(focusId); if (n) { n.focus(); try { n.setSelectionRange(n.value.length, n.value.length); } catch (e) { /* not a text box */ } } }
 }
 window.addEventListener('hashchange', () => { if (location.hash !== '#add') draft = draft && draft.existing ? draft : null; render(); window.scrollTo(0, 0); });
 window.addEventListener('online', sync);
