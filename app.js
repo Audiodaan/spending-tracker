@@ -11,6 +11,7 @@ let data = load(LS.data, null);
 let queue = load(LS.queue, []);
 let syncing = false, lastSyncError = '';
 let draft = null; // the entry being logged or edited
+let setupDraft = {}; // what is typed on the Connect screen, kept when the screen redraws
 let limitDraft = null; // the limits screen's working copy
 
 function load(k, d) { try { const v = JSON.parse(localStorage.getItem(k)); return v == null ? d : v; } catch (e) { return d; } }
@@ -331,8 +332,8 @@ function viewHistory(m) {
 function viewSetup() {
   return `<h1>Connect to your sheet</h1>
   <p class="small muted" style="line-height:1.5">Paste the web app address from Apps Script (it ends in /exec) and your secret key. Both stay on this device only.</p>
-  <label class="field">Web app address<input id="url" value="${esc(cfg.url)}" placeholder="https://script.google.com/macros/s/…/exec"></label>
-  <label class="field" style="margin-top:10px">Secret key<input id="key" value="${esc(cfg.key)}" autocomplete="off"></label>
+  <label class="field">Web app address<input id="url" value="${esc(setupDraft.url != null ? setupDraft.url : cfg.url)}" oninput="setupDraft.url=this.value" placeholder="https://script.google.com/macros/s/…/exec"></label>
+  <label class="field" style="margin-top:10px">Secret key<input id="key" value="${esc(setupDraft.key != null ? setupDraft.key : cfg.key)}" oninput="setupDraft.key=this.value" autocomplete="off"></label>
   <button class="primary" id="connect" onclick="saveSetup()" ${syncing ? 'disabled' : ''}>${syncing ? 'Connecting…' : 'Connect'}</button>
   ${lastSyncError ? `<p class="small" style="color:${C.red};line-height:1.5">${esc(lastSyncError)}</p>` : ''}`;
 }
