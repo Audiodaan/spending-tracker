@@ -337,8 +337,16 @@ function viewSetup() {
   ${lastSyncError ? `<p class="small" style="color:${C.red};line-height:1.5">${esc(lastSyncError)}</p>` : ''}`;
 }
 async function saveSetup() {
-  const url = document.getElementById('url').value.trim(), key = document.getElementById('key').value.trim();
-  if (!/^https:\/\/script\.google\.com\/.+\/exec$/.test(url)) { lastSyncError = 'The web app address should start with https://script.google.com/ and end in /exec.'; render(); return; }
+  const rawUrl = document.getElementById('url').value, key = document.getElementById('key').value.replace(/\s+/g, '');
+  // Pick the web app address out of whatever was pasted (extra spaces, a trailing slash, or ?parameters are ignored).
+  const m = rawUrl.replace(/\s+/g, '').match(/(?:https?:\/\/)?script\.google\.com\/([^"'<>?#]*?\/(exec|dev))(?=$|[\/?#])/);
+  if (!m) {
+    const shown = rawUrl.trim().slice(0, 45);
+    lastSyncError = 'The web app address should start with https://script.google.com/ and end in /exec. The address box now starts with: "' + shown + (rawUrl.trim().length > 45 ? '…' : '') + '"' + (shown ? '' : ' (it is empty)') + '.';
+    render(); return;
+  }
+  const url = 'https://script.google.com/' + m[1];
+  if (m[2] === 'dev') { lastSyncError = 'This is the test address (ending in /dev). Please use the deployment address ending in /exec, from Deploy, then Manage deployments.'; render(); return; }
   if (!key) { lastSyncError = 'Please paste your secret key.'; render(); return; }
   cfg = { url, key }; save(LS.cfg, cfg);
   lastSyncError = '';
