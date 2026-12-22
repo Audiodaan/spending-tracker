@@ -144,10 +144,10 @@ function viewMonth(m) {
     const warn = s > l ? `Over by ${eur(s - l)}.` : (t === C.amber ? `${eur(l - s)} left for ${dleft} days` : '');
     return `<a class="cat" href="#cat/${encodeURIComponent(c.name)}/${m}"><div class="row"><span style="font-size:15px;font-weight:500">${esc(c.name)}</span><span class="nums"><b style="color:${t}">${eur(s)}</b><span class="muted"> / ${eur(l).slice(2)}</span></span></div>${bar(s, l, t, pace)}${warn ? `<span class="warn" style="color:${t}">${esc(warn)}</span>` : ''}</a>`;
   }).join('');
-  const latest = (data.entries || []).slice().sort((a, b) => String(b.date + b.savedAt).localeCompare(String(a.date + a.savedAt))).slice(0, 8);
+  const latest = (data.entries || []).filter((e) => e.type !== 'pot').slice().sort((a, b) => String(b.date + b.savedAt).localeCompare(String(a.date + a.savedAt))).slice(0, 8);
   return `
   <div class="row"><div><div class="small muted">${m === curMonth() ? `Day ${new Date().getDate()} of ${daysIn(m)}` : ''}</div><h1>${monthName(m)}</h1></div>
-    <div class="row" style="gap:6px"><a class="ghost" style="display:flex;align-items:center" href="#month/${addMonths(m, -1)}" aria-label="Previous month">‹</a><a class="ghost" style="display:flex;align-items:center" href="#month/${addMonths(m, 1)}" aria-label="Next month">›</a></div></div>
+    <div class="row" style="gap:6px"><a class="ghost" style="display:flex;align-items:center" href="#help" aria-label="Help">?</a><a class="ghost" style="display:flex;align-items:center" href="#month/${addMonths(m, -1)}" aria-label="Previous month">‹</a><a class="ghost" style="display:flex;align-items:center" href="#month/${addMonths(m, 1)}" aria-label="Next month">›</a></div></div>
   ${syncLine()}
   <div class="grid2"><div>
   <div class="hero"><span class="lbl">Left to spend on day-to-day things</span>
@@ -158,6 +158,7 @@ function viewMonth(m) {
   <div class="row tiny muted" style="margin-top:14px"><span>Categories you log</span><a href="#limits/${m}" style="font-weight:600">Edit limits</a></div>
   ${rows}
   <a class="row small" style="padding:10px 0;color:var(--muted)" href="#bills/${m}"><span>Fixed bills, counted automatically <span style="color:var(--teal-d);font-weight:600">· See and edit</span></span><span>${eur(fixedMonthly(m))} a month</span></a>
+  <a class="row small" style="padding:0 0 10px;color:var(--muted)" href="#pot"><span>Into the pot this month <span style="color:var(--teal-d);font-weight:600">· See the pot</span></span><span>${eur(potMonthly(m))}</span></a>
   <div class="row small muted" style="padding:0 0 10px"><span>Income logged this month</span><span class="inc">${eur(income)}</span></div>
   </div><div>
   <h2>Latest entries</h2>${latest.length ? latest.map(entryRow).join('') : '<div class="empty">Nothing logged yet. Press + to log your first spend.</div>'}
@@ -292,6 +293,7 @@ function viewGoals() {
     <div><span class="big">${eur(saved)}</span><span class="of">of ${eur(goal)}</span></div>
     <span class="note">${next ? `The goal changes to ${eur(savingGoal(next))} in ${monthName(next)}.` : ''} Log a transfer to savings with the Saving switch on the + screen.</span></div>
   ${goals}
+  ${potCard()}
   ${mortgageCard()}
   <div class="tiny muted" style="margin-top:10px">Targets and current amounts are kept in the Goals tab of the sheet.</div>`;
 }
@@ -465,6 +467,128 @@ function saveMortgage() {
 }
 function delMortgage(id) { queueOp({ type: 'deleteMortgage', id }); toast('Deleted'); }
 
+/* ---------- The pot ----------
+   One separate account that pays for everything that does not come every month:
+   the yearly bills (spread over 12 months) and the yearly budgets for travel, car and home repairs.
+   Money in: one standing order a month. Money out: each yearly bill in its charge month, and each
+   spend logged in a yearly category. You move that money back to your main account when it is charged. */
+function settingStr(name) { const s = (data.settings || []).find((x) => String(x.name).toLowerCase().startsWith(name)); return s ? String(s.value == null ? '' : s.value).trim() : ''; }
+function yearlyBills(m) { return (data.fixed || []).filter((f) => f.often === 'yearly' && inRange(m, f.from, f.until)); }
+function yearlyBillsMonthly(m) { return yearlyBills(m).reduce((s, f) => s + toEur(Number(f.amount) || 0, f.currency) / 12, 0); }
+/** What the standing order should be: the irregular-costs budget plus a twelfth of the yearly bills. */
+function potRecommended(m) { return pot() + yearlyBillsMonthly(m); }
+function potMonthly(m) { const v = Number(settingStr('pot standing order')); return v > 0 ? v : Math.ceil(potRecommended(m) / 5) * 5; }
+function potStart() { const s = settingStr('pot start month'); return /^\d{4}-\d{2}/.test(s) ? s.slice(0, 7) : '2027-01'; }
+function potBillsIn(m) { return yearlyBills(m).filter((f) => Number(f.chargeMonth) === Number(m.slice(5))); }
+function potSpends(m) { const names = cats('yearly').map((c) => c.name); return entriesIn(m, 'spend').filter((e) => names.includes(e.category)); }
+function potLog() { return (data.entries || []).filter((e) => e.type === 'pot').sort((a, b) => String(a.date).localeCompare(String(b.date))); }
+/** Month by month: in = standing order, out = yearly bills charged that month + yearly-category spends. */
+function potMonth(m) {
+  const bills = potBillsIn(m), spends = potSpends(m), log = potLog().filter((e) => monthOf(e.date) === m);
+  const extraIn = sum(log.filter((e) => e.category === 'Extra in')), takenOut = sum(log.filter((e) => e.category === 'Taken out'));
+  const billsOut = bills.reduce((s, f) => s + toEur(Number(f.amount) || 0, f.currency), 0);
+  return { m, in: potMonthly(m), bills, billsOut, spends, spendsOut: sum(spends), extraIn, takenOut };
+}
+function potState() {
+  const start = potStart(), cm = curMonth();
+  const checks = potLog().filter((e) => e.category === 'Balance check');
+  const chk = checks.length ? checks[checks.length - 1] : null;
+  // Start from the latest balance check, or from the starting balance at the start month.
+  let bal = chk ? Number(chk.eur) || 0 : setting('pot starting balance', 0);
+  let from = chk ? addMonths(monthOf(chk.date), 1) : start;
+  const rows = [];
+  if (chk) {
+    // Count what happened in the check's own month after the check date.
+    const m0 = monthOf(chk.date), after = (e) => String(e.date) > String(chk.date);
+    const pm = potMonth(m0);
+    bal -= sum(pm.spends.filter(after)); bal += sum(potLog().filter((e) => monthOf(e.date) === m0 && after(e) && e.category === 'Extra in')); bal -= sum(potLog().filter((e) => monthOf(e.date) === m0 && after(e) && e.category === 'Taken out'));
+  }
+  for (let m = from; m <= cm; m = addMonths(m, 1)) { const pm = potMonth(m); bal += pm.in + pm.extraIn - pm.billsOut - pm.spendsOut - pm.takenOut; rows.push(Object.assign(pm, { after: bal })); }
+  // Look ahead 12 months with only the yearly bills (the irregular budget goes in and out evenly).
+  let proj = bal, low = bal, lowM = null;
+  for (let i = 1; i <= 12; i++) {
+    const m = addMonths(cm, i); if (m < start) continue;
+    proj += potMonthly(m) - potBillsIn(m).reduce((s, f) => s + toEur(Number(f.amount) || 0, f.currency), 0) - pot();
+    if (proj < low) { low = proj; lowM = m; }
+  }
+  const started = cm >= start;
+  const noMonth = yearlyBills(cm >= start ? cm : start).filter((f) => !f.chargeMonth);
+  return { bal, rows, chk, low, lowM, started, start, noMonth };
+}
+let potDraft = null;
+function viewPot() {
+  const S = potState(), cm = curMonth(), m = cm >= S.start ? cm : S.start, pm = potMonth(m);
+  const rec = potRecommended(m), so = potMonthly(m), custom = Number(settingStr('pot standing order')) > 0;
+  if (!potDraft) potDraft = { what: '', amount: '', date: today(), note: '', err: '' };
+  const D = potDraft;
+  const outRows = [...pm.bills.map((f) => ({ what: f.name, sub: 'Yearly bill', amt: toEur(Number(f.amount) || 0, f.currency) })), ...pm.spends.map((e) => ({ what: e.note || e.category, sub: e.category + ' · ' + niceDate(e.date), amt: Number(e.eur) || 0 }))];
+  const form = D.what ? `<div class="card" style="margin-top:12px"><b>${{ 'Balance check': 'Enter the real pot balance', 'Extra in': 'Add extra money to the pot', 'Taken out': 'Take money out for something else' }[D.what]}</b>
+    <div class="row" style="gap:10px;margin-top:8px;align-items:flex-end"><label class="field" style="flex:1">Amount (EUR)<input id="pamt" inputmode="decimal" value="${esc(D.amount)}" oninput="potDraft.amount=this.value"></label>
+    <label class="field" style="flex:1">Date<input type="date" value="${esc(D.date)}" onchange="potDraft.date=this.value"></label></div>
+    <label class="field" style="margin-top:10px">Note<input id="pnote" value="${esc(D.note)}" oninput="potDraft.note=this.value"></label>
+    ${D.err ? `<p class="small" style="color:${C.red}">${esc(D.err)}</p>` : ''}
+    <div class="row" style="gap:10px"><button class="ghost" style="min-height:54px;margin-top:10px;flex:1" onclick="potDraft=null;render()">Cancel</button><button class="primary" style="flex:2" onclick="savePot()">Save</button></div></div>`
+    : `<div class="row" style="gap:8px;margin-top:12px;flex-wrap:wrap"><button class="ghost" style="flex:1" onclick="potDraft.what='Balance check';render()">Enter real balance</button><button class="ghost" style="flex:1" onclick="potDraft.what='Extra in';render()">Add extra</button><button class="ghost" style="flex:1" onclick="potDraft.what='Taken out';render()">Take out</button></div>`;
+  const log = potLog().slice().reverse().map((e) => `<div class="entry" style="cursor:default"><div><div class="what">${esc({ 'Balance check': 'Real balance entered', 'Extra in': 'Extra money in', 'Taken out': 'Taken out' }[e.category] || e.category)}</div><div class="tiny muted">${esc(niceDate(e.date))}${e.note ? ' · ' + esc(e.note) : ''}</div></div>
+    <div class="row" style="gap:8px"><span class="amt">${eur(e.eur)}</span><button class="ghost danger" style="min-height:36px" onclick='delPot(${JSON.stringify(String(e.id))})'>Delete</button></div></div>`).join('');
+  return `<div class="row"><div><div class="small muted">Money set aside for costs that don't come every month</div><h1>The pot</h1></div><a class="ghost" style="display:flex;align-items:center" href="#help/pot">Help</a></div>${syncLine()}
+  <div class="hero"><span class="lbl">${S.started ? 'Should be in the pot now' : 'Starts in ' + monthName(S.start)}</span><div><span class="big" style="color:${S.bal < 0 ? '#FFB4A8' : '#fff'}">${eur(S.bal)}</span></div>
+    <span class="note">${S.chk ? `Based on the real balance you entered on ${esc(niceDate(S.chk.date))}, plus what came in and went out since.` : `Counted from a starting balance of ${eur(setting('pot starting balance', 0))} in ${monthName(S.start)}, plus a standing order of ${eur(so)} each month, minus what went out. Enter the real balance now and then to keep it exact.`}</span></div>
+  ${S.low < 0 ? `<div class="box bad"><b>The pot would run short by ${eur(-S.low)} in ${monthName(S.lowM)}</b><br>Big yearly bills come before enough has built up. Put about ${eur(Math.ceil(-S.low / 50) * 50)} in once at the start (the Add extra button), so it never goes below zero.</div>` : ''}
+  ${S.noMonth.length ? `<div class="box bad">These yearly bills have no charge month yet, so the pot can't tell when they go out: <b>${esc(S.noMonth.map((f) => f.name).join(', '))}</b>. Set the month on the <a href="#bills/${m}">Fixed bills</a> screen.</div>` : ''}
+  <h2>${monthName(m)}</h2>
+  <div class="card">
+    <div class="row small"><span>In: standing order</span><b class="inc">+ ${eur(so)}</b></div>
+    ${outRows.length ? outRows.map((r) => `<div class="row small" style="margin-top:6px"><span>Out: ${esc(r.what)} <span class="muted">· ${esc(r.sub)}</span></span><b>− ${eur(r.amt)}</b></div>`).join('') : '<div class="small muted" style="margin-top:6px">Nothing has gone out this month.</div>'}
+    ${outRows.length ? `<div class="box ok" style="margin-top:10px">These were paid from your main account, so move <b>${eur(outRows.reduce((s, r) => s + r.amt, 0))}</b> from the pot back to it.</div>` : ''}
+  </div>
+  <h2>The standing order</h2>
+  <div class="card small">
+    <div class="row"><span>Irregular costs (travel, car, home repairs)</span><span>${eur(pot())}</span></div>
+    <div class="row" style="margin-top:6px"><span>Yearly bills, a twelfth of ${eur(yearlyBillsMonthly(m) * 12)}</span><span>${eur(yearlyBillsMonthly(m))}</span></div>
+    <div class="row" style="margin-top:6px;font-weight:600"><span>Needed each month</span><span>${eur(rec)}</span></div>
+    <div class="tiny muted" style="margin-top:8px">${custom ? `Your standing order is set to ${eur(so)} in the Settings tab of the sheet.` : `The app assumes a standing order of ${eur(so)} (rounded up). If yours is different, put the real amount in the Settings tab of the sheet, on the row "Pot standing order per month".`}</div>
+  </div>
+  ${form}
+  ${log ? `<h2>Pot log</h2>${log}` : ''}`;
+}
+function savePot() {
+  const D = potDraft, amt = Number(String(D.amount).replace(/[\s€]/g, '').replace(',', '.'));
+  if (!(amt >= 0) || String(D.amount).trim() === '') { D.err = 'Please enter the amount as a number.'; return render(); }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(D.date)) { D.err = 'Please pick a date.'; return render(); }
+  const accs = data.accounts || [];
+  queueOp({ type: 'addEntry', entry: { id: uid(), date: D.date, type: 'pot', category: D.what, amount: amt, currency: 'EUR', eur: amt, account: accs.length ? accs[0].name : '', note: D.note || '' } });
+  potDraft = null; toast('Saved'); render();
+}
+function delPot(id) { queueOp({ type: 'deleteEntry', id }); toast('Deleted'); }
+function potCard() {
+  const S = potState();
+  return `<a class="card row" href="#pot" style="margin-top:10px;color:var(--ink)"><div><b style="font-size:15px">The pot</b><div class="tiny muted">For yearly bills, travel and repairs</div></div><span class="row" style="gap:8px"><span class="small">${S.started ? eur(S.bal) : 'Starts ' + monthName(S.start)}</span><span aria-hidden="true">›</span></span></a>`;
+}
+
+/* ---------- Help ---------- */
+function viewHelp(section) {
+  const so = potMonthly(curMonth() >= potStart() ? curMonth() : potStart());
+  const S = (id, title, body) => `<div class="card" id="help-${id}" style="margin-top:12px${section === id ? ';border-color:' + C.teal : ''}"><b style="font-size:16px">${title}</b><div class="small" style="line-height:1.55;margin-top:6px">${body}</div></div>`;
+  return `<div class="row"><h1>How it works</h1><a class="ghost" style="display:flex;align-items:center" href="#month">Done</a></div>
+  ${S('money', 'Where your salary goes', `Every month your salary is split into five parts:
+    <ol style="padding-left:18px;margin:6px 0"><li><b>Fixed bills</b>: mortgage, loans, utilities, therapy, subscriptions. They leave your account by themselves. You don't log them.</li>
+    <li><b>The pot</b>: one standing order to a separate account, for costs that don't come every month (see below).</li>
+    <li><b>Saving</b>: your monthly saving goal. Log the transfer with the Saving switch on the + screen.</li>
+    <li><b>Day-to-day spending</b>: groceries, eating out and the other monthly categories. This is what you log.</li>
+    <li><b>Spare</b>: anything left over. The Edit limits screen shows it, and you can add it to saving or a limit.</li></ol>`)}
+  ${S('left', '"Left to spend on day-to-day things"', `Your monthly limits added up, minus what you logged in those categories this month. It only covers the day-to-day categories, not fixed bills, the pot or saving. The bar fills as you spend; the small mark is how far through the month you are. Amber means you are spending faster than the month is passing, red means over the limit.`)}
+  ${S('pot', 'The pot', `The pot is a separate account (for example a Revolut pocket) for everything that doesn't come every month. It has two parts:
+    <ul style="padding-left:18px;margin:6px 0"><li><b>Yearly bills</b>, such as home insurance, council tax, car insurance and website hosting. They are charged once a year, so you put away a twelfth of them each month.</li>
+    <li><b>Irregular costs</b>: the yearly budgets for travel, car repairs and home repairs. Nobody knows when the car breaks, so you put away the same amount every month.</li></ul>
+    <b>What you do:</b> set up one standing order into the pot each month (now ${eur(so)}). When one of those costs is charged to your main account, move the same amount back from the pot. Log trips and repairs as normal spends in their yearly category. Yearly bills are counted automatically.<br><br>
+    <b>What the app does:</b> the Pot screen (on the Goals tab) shows what should be in the pot, what went out this month, and how much to move back. It warns you if a big bill would come before enough has built up. Enter the real balance from your bank now and then, and the app corrects itself.`)}
+  ${S('bills', 'Fixed bills', `Everything that is paid automatically, listed on the Fixed bills screen (tap the Fixed bills line on the Month screen). Yearly bills count as a twelfth per month there, because the pot pays for them. To change an amount, tap the bill and choose from which month it applies; earlier months keep the old amount.`)}
+  ${S('limits', 'Limits and saving goal', `Tap Edit limits on the Month screen. Change a limit for this month only or from now on. The screen checks that limits plus saving fit into what is left after fixed bills and the pot.`)}
+  ${S('yearly', 'Yearly budgets', `Travel, car repairs and home repairs each have a budget per year. Spending there doesn't touch the monthly "left to spend" number. You see it on the Year screen, and it comes out of the pot.`)}
+  ${S('mortgage', 'Mortgage', `On the Goals tab. It estimates what you still owe from the last balance you entered, the monthly payment and the interest rate. Log overpayments there, and enter the bank's balance once or twice a year to keep it exact.`)}`;
+}
+
 function viewLimits(m) {
   const monthly = cats('monthly'), yearly = cats('yearly');
   if (!limitDraft || limitDraft.m !== m) {
@@ -501,11 +625,11 @@ function saveLimits() {
 }
 
 function viewHistory(m) {
-  const list = entriesIn(m).sort((a, b) => String(b.date + b.savedAt).localeCompare(String(a.date + a.savedAt)));
+  const list = entriesIn(m).filter((e) => e.type !== 'pot').sort((a, b) => String(b.date + b.savedAt).localeCompare(String(a.date + a.savedAt)));
   return `<div class="row"><h1>History</h1><div class="row" style="gap:6px"><a class="ghost" style="display:flex;align-items:center" href="#history/${addMonths(m, -1)}" aria-label="Previous month">‹</a><a class="ghost" style="display:flex;align-items:center" href="#history/${addMonths(m, 1)}" aria-label="Next month">›</a></div></div>
   <div class="small muted" style="margin:4px 0 8px">${monthName(m)} · tap an entry to change or delete it</div>${syncLine()}
   ${list.length ? list.map(entryRow).join('') : '<div class="empty">Nothing logged this month.</div>'}
-  <h2 style="margin-top:28px">Settings</h2><a class="ghost" style="display:inline-flex;align-items:center" href="#setup">Sheet connection</a> <a class="ghost" style="display:inline-flex;align-items:center" href="#bills/${m}">Fixed bills</a> <a class="ghost" style="display:inline-flex;align-items:center" href="#mortgage">Mortgage</a>`;
+  <h2 style="margin-top:28px">Settings</h2><a class="ghost" style="display:inline-flex;align-items:center" href="#setup">Sheet connection</a> <a class="ghost" style="display:inline-flex;align-items:center" href="#bills/${m}">Fixed bills</a> <a class="ghost" style="display:inline-flex;align-items:center" href="#mortgage">Mortgage</a> <a class="ghost" style="display:inline-flex;align-items:center" href="#help">Help</a>`;
 }
 
 function viewSetup() {
@@ -555,6 +679,8 @@ function render() {
   else if (route === 'bills') app.innerHTML = viewBills(a || curMonth());
   else if (route === 'bill') app.innerHTML = viewBill(a, b || curMonth());
   else if (route === 'mortgage') app.innerHTML = viewMortgage();
+  else if (route === 'pot') app.innerHTML = viewPot();
+  else if (route === 'help') { app.innerHTML = viewHelp(a); if (a) { const el = document.getElementById('help-' + a); if (el) setTimeout(() => el.scrollIntoView({ block: 'start' }), 0); } }
   else app.innerHTML = viewMonth(a || curMonth());
   if (focusId) { const n = document.getElementById(focusId); if (n) { n.focus(); try { n.setSelectionRange(n.value.length, n.value.length); } catch (e) { /* not a text box */ } } }
 }
