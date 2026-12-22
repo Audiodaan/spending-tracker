@@ -497,6 +497,12 @@ function potState() {
   let bal = chk ? Number(chk.eur) || 0 : setting('pot starting balance', 0);
   let from = chk ? addMonths(monthOf(chk.date), 1) : start;
   const rows = [];
+  if (!chk) {
+    // Money put in or taken out before the pot's first month counts towards its starting balance.
+    const early = potLog().filter((e) => monthOf(e.date) < start);
+    bal += sum(early.filter((e) => e.category === 'Extra in')) - sum(early.filter((e) => e.category === 'Taken out'));
+  }
+  const startBal = bal;
   if (chk) {
     // Count what happened in the check's own month after the check date.
     const m0 = monthOf(chk.date), after = (e) => String(e.date) > String(chk.date);
@@ -513,7 +519,7 @@ function potState() {
   }
   const started = cm >= start;
   const noMonth = yearlyBills(cm >= start ? cm : start).filter((f) => !f.chargeMonth);
-  return { bal, rows, chk, low, lowM, started, start, noMonth };
+  return { bal, rows, chk, low, lowM, started, start, noMonth, startBal };
 }
 let potDraft = null;
 function viewPot() {
@@ -533,14 +539,14 @@ function viewPot() {
     <div class="row" style="gap:8px"><span class="amt">${eur(e.eur)}</span><button class="ghost danger" style="min-height:36px" onclick='delPot(${JSON.stringify(String(e.id))})'>Delete</button></div></div>`).join('');
   return `<div class="row"><div><div class="small muted">Money set aside for costs that don't come every month</div><h1>The pot</h1></div><a class="ghost" style="display:flex;align-items:center" href="#help/pot">Help</a></div>${syncLine()}
   <div class="hero"><span class="lbl">${S.started ? 'Should be in the pot now' : 'Starts in ' + monthName(S.start)}</span><div><span class="big" style="color:${S.bal < 0 ? '#FFB4A8' : '#fff'}">${eur(S.bal)}</span></div>
-    <span class="note">${S.chk ? `Based on the real balance you entered on ${esc(niceDate(S.chk.date))}, plus what came in and went out since.` : `Counted from a starting balance of ${eur(setting('pot starting balance', 0))} in ${monthName(S.start)}, plus a standing order of ${eur(so)} each month, minus what went out. Enter the real balance now and then to keep it exact.`}</span></div>
+    <span class="note">${S.chk ? `Based on the real balance you entered on ${esc(niceDate(S.chk.date))}, plus what came in and went out since.` : `${S.started ? `Counted from ${eur(S.startBal)} at the start of ${monthName(S.start)}, plus the standing order each month, minus what went out.` : `What is in the pot when it starts. From then on the standing order of ${eur(so)} goes in every month.`} Enter the real balance from your bank now and then to keep it exact.`}</span></div>
   ${S.low < 0 ? `<div class="box bad"><b>The pot would run short by ${eur(-S.low)} in ${monthName(S.lowM)}</b><br>Big yearly bills come before enough has built up. Put about ${eur(Math.ceil(-S.low / 50) * 50)} in once at the start (the Add extra button), so it never goes below zero.</div>` : ''}
   ${S.noMonth.length ? `<div class="box bad">These yearly bills have no charge month yet, so the pot can't tell when they go out: <b>${esc(S.noMonth.map((f) => f.name).join(', '))}</b>. Set the month on the <a href="#bills/${m}">Fixed bills</a> screen.</div>` : ''}
-  <h2>${monthName(m)}</h2>
+  <h2>${m > cm ? 'Coming up in ' + monthName(m) : monthName(m)}</h2>
   <div class="card">
     <div class="row small"><span>In: standing order</span><b class="inc">+ ${eur(so)}</b></div>
-    ${outRows.length ? outRows.map((r) => `<div class="row small" style="margin-top:6px"><span>Out: ${esc(r.what)} <span class="muted">· ${esc(r.sub)}</span></span><b>− ${eur(r.amt)}</b></div>`).join('') : '<div class="small muted" style="margin-top:6px">Nothing has gone out this month.</div>'}
-    ${outRows.length ? `<div class="box ok" style="margin-top:10px">These were paid from your main account, so move <b>${eur(outRows.reduce((s, r) => s + r.amt, 0))}</b> from the pot back to it.</div>` : ''}
+    ${outRows.length ? outRows.map((r) => `<div class="row small" style="margin-top:6px"><span>Out: ${esc(r.what)} <span class="muted">· ${esc(r.sub)}</span></span><b>− ${eur(r.amt)}</b></div>`).join('') : `<div class="small muted" style="margin-top:6px">${m > cm ? 'No yearly bills are due this month.' : 'Nothing has gone out this month.'}</div>`}
+    ${outRows.length ? `<div class="box ok" style="margin-top:10px">${m > cm ? 'When these are charged to your main account, move' : 'These were paid from your main account, so move'} <b>${eur(outRows.reduce((s, r) => s + r.amt, 0))}</b> from the pot back to it.</div>` : ''}
   </div>
   <h2>The standing order</h2>
   <div class="card small">
