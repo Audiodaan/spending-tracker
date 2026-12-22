@@ -323,9 +323,12 @@ function viewBills(m) {
     const ends = f.until ? `until ${monthName(String(f.until))}` : '';
     const per = f.often === 'yearly' || f.currency === 'GBP' ? `${eur(toEur(Number(f.amount), f.currency) / (f.often === 'yearly' ? 12 : 1))} a month` : '';
     const sub = [extra, per, f.often === 'yearly' && f.chargeMonth ? 'charged in ' + MONTHS[Number(f.chargeMonth) - 1] : '', ends].filter(Boolean).join(' · ');
-    return `<a class="entry" href="#bill/${encodeURIComponent(f.name)}/${m}"><div><div class="what">${esc(f.name)}</div>${sub ? `<div class="tiny muted">${esc(sub)}</div>` : ''}</div><span class="amt">${esc(billLabel(f))}</span></a>`;
+    return `<a class="entry" href="#bill/${encodeURIComponent(f.name)}/${m}"><div><div class="what">${esc(f.name.replace(/^sub\s*-\s*/i, ''))}</div>${sub ? `<div class="tiny muted">${esc(sub)}</div>` : ''}</div><span class="amt">${esc(billLabel(f))}</span></a>`;
   };
-  const monthly = act.filter((f) => f.often !== 'yearly'), yearly = act.filter((f) => f.often === 'yearly');
+  const isSub = (f) => /^sub\s*-\s*/i.test(f.name);
+  const subs = act.filter(isSub), rest = act.filter((f) => !isSub(f));
+  const monthly = rest.filter((f) => f.often !== 'yearly'), yearly = rest.filter((f) => f.often === 'yearly');
+  const subTotal = subs.reduce((t, f) => t + toEur(Number(f.amount) || 0, f.currency) / (f.often === 'yearly' ? 12 : 1), 0);
   return `<div class="row"><div><div class="small muted">Counted automatically every month</div><h1>Fixed bills</h1></div>
     <div class="row" style="gap:6px"><a class="ghost" style="display:flex;align-items:center" href="#bills/${addMonths(m, -1)}" aria-label="Previous month">‹</a><a class="ghost" style="display:flex;align-items:center" href="#bills/${addMonths(m, 1)}" aria-label="Next month">›</a></div></div>
   ${syncLine()}
@@ -333,9 +336,10 @@ function viewBills(m) {
     <span class="note">Yearly bills are spread over 12 months. Pounds are converted at ${rate()}.</span></div>
   <h2>Monthly</h2>${monthly.map((f) => line(f)).join('') || '<div class="empty">None.</div>'}
   <h2>Yearly</h2>${yearly.map((f) => line(f)).join('') || '<div class="empty">None.</div>'}
+  ${subs.length ? `<div class="row" style="margin-top:18px"><h2 style="margin:0">Subscriptions</h2><span class="small muted">${eur(subTotal)} a month</span></div>${subs.map((f) => line(f)).join('')}` : ''}
   ${later.length ? `<h2>Starting later</h2>${later.map((f) => line(f, 'from ' + monthName(String(f.from)))).join('')}` : ''}
   <a class="primary" style="display:flex;align-items:center;justify-content:center" href="#bill/new/${m}">Add a bill</a>
-  <div class="tiny muted" style="margin-top:10px">Tap a bill to change its amount from a chosen month, or to stop it. Earlier months keep the old amount.</div>`;
+  <div class="tiny muted" style="margin-top:10px">Tap a bill to change its amount from a chosen month, or to stop it. Earlier months keep the old amount. A bill whose name starts with "Sub - " is listed under Subscriptions.</div>`;
 }
 let billDraft = null;
 function monthOptions(sel, start, n, blank) {
