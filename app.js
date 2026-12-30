@@ -393,9 +393,24 @@ function stopBill() {
 /* ---------- Mortgage ---------- */
 function mortgageRate() { return setting('mortgage interest', 3) / 100; }
 function payDay() { return Math.min(28, Math.max(1, setting('mortgage payment day', 1))); }
-/** The regular payment in month m: the fixed bill whose name starts with "Mortgage". */
+function isOverpayBill(f) { return /mortgage/i.test(f.name) && /overpay/i.test(f.name); }
+/** The regular overpayment in month m: fixed bills named "Mortgage overpayment". Counted automatically, never logged by hand. */
+function monthlyOverpay(m) {
+  return (data.fixed || []).filter((f) => isOverpayBill(f) && f.often !== 'yearly' && inRange(m, f.from, f.until)).reduce((t, f) => t + toEur(Number(f.amount) || 0, f.currency), 0);
+}
+/** Months until the loan is paid off from balance bal, and the interest paid on the way. extra(m) is the overpayment in month m. */
+function payoff(bal, pay, r, extra) {
+  let months = 0, interest = 0;
+  while (bal > 0.5 && months < 600) {
+    const x = extra(addMonths(curMonth(), months + 1)), i = bal * r;
+    if (pay + x <= i) return { months: null, interest };
+    interest += i; bal -= Math.min(bal, pay + x - i); months++;
+  }
+  return { months: bal > 0.5 ? null : months, interest };
+}
+/** The regular payment in month m: the fixed bill whose name starts with "Mortgage", leaving out the overpayment. */
 function mortgagePayment(m) {
-  const bills = (data.fixed || []).filter((f) => /^mortgage/i.test(f.name) && f.often !== 'yearly');
+  const bills = (data.fixed || []).filter((f) => /^mortgage/i.test(f.name) && !isOverpayBill(f) && f.often !== 'yearly');
   const f = bills.find((x) => inRange(m, x.from, x.until)) || bills.filter((x) => String(x.from || '') > m).sort((a, b) => String(a.from).localeCompare(String(b.from)))[0];
   return f ? toEur(Number(f.amount) || 0, f.currency) : 0;
 }
@@ -410,7 +425,10 @@ function mortgageState() {
   const events = log.filter((x) => /overpay/i.test(x.what) && String(x.date) > String(chk.date) && String(x.date) <= t).map((x) => ({ date: String(x.date), over: Number(x.amount) || 0 }));
   for (let mm = addMonths(monthOf(chk.date), 0); mm <= curMonth(); mm = addMonths(mm, 1)) {
     const d = mm + '-' + pad(payDay());
-    if (d > String(chk.date) && d <= t) events.push({ date: d, pay: mortgagePayment(mm) });
+    if (d > String(chk.date) && d <= t) {
+      events.push({ date: d, pay: mortgagePayment(mm) });
+      if (monthlyOverpay(mm)) events.push({ date: d, over: monthlyOverpay(mm) });
+    }
   }
   events.sort((a, b) => a.date.localeCompare(b.date) || (a.pay ? -1 : 1));
   for (const e of events) {
@@ -419,18 +437,20 @@ function mortgageState() {
     interest += i; principal += p; bal -= p;
   }
   bal = Math.max(0, bal);
-  // Look ahead with the current payment.
-  let fb = bal, months = 0, futureInterest = 0; const pay = mortgagePayment(curMonth());
-  while (fb > 0.5 && months < 600 && pay > fb * r) { const i = fb * r; futureInterest += i; fb -= Math.min(fb, pay - i); months++; }
-  const yearOver = log.filter((x) => /overpay/i.test(x.what) && String(x.date).slice(0, 4) === t.slice(0, 4)).reduce((s, x) => s + (Number(x.amount) || 0), 0);
-  return { chk, bal, interest, principal, over, pay, months: pay > fb * r || fb <= 0.5 ? months : null, futureInterest, yearOver, log };
+  // Look ahead with the current payment, with and without the regular overpayment.
+  const pay = mortgagePayment(curMonth()), plan = payoff(bal, pay, r, monthlyOverpay), base = payoff(bal, pay, r, () => 0);
+  const extra = monthlyOverpay(curMonth()) || monthlyOverpay(addMonths(curMonth(), 1));
+  let regularOver = 0;
+  for (let mm = t.slice(0, 4) + '-01'; mm <= curMonth(); mm = addMonths(mm, 1)) if (mm + '-' + pad(payDay()) <= t) regularOver += monthlyOverpay(mm);
+  const yearOver = log.filter((x) => /overpay/i.test(x.what) && String(x.date).slice(0, 4) === t.slice(0, 4)).reduce((s, x) => s + (Number(x.amount) || 0), regularOver);
+  return { chk, bal, interest, principal, over, pay, extra, months: plan.months, futureInterest: plan.interest, base, yearOver, log };
 }
 let mortDraft = null;
 function viewMortgage() {
   const S = mortgageState();
   if (!mortDraft) mortDraft = { what: '', amount: '', date: today(), effect: 'Shorter term', note: '', err: '' };
   const D = mortDraft;
-  const payoff = S && S.months != null ? addMonths(curMonth(), S.months) : null;
+  const paidOff = S && S.months != null ? addMonths(curMonth(), S.months) : null;
   const form = D.what ? `<div class="card" style="margin-top:12px"><b>${D.what === 'Overpayment' ? 'Log an overpayment' : 'Enter the balance from your bank'}</b>
     <div class="row" style="gap:10px;margin-top:8px;align-items:flex-end"><label class="field" style="flex:1">${D.what === 'Overpayment' ? 'Amount paid extra (EUR)' : 'Outstanding balance (EUR)'}<input id="mamt" inputmode="decimal" value="${esc(D.amount)}" oninput="mortDraft.amount=this.value"></label>
     <label class="field" style="flex:1">Date<input type="date" value="${esc(D.date)}" onchange="mortDraft.date=this.value"></label></div>
@@ -444,13 +464,14 @@ function viewMortgage() {
     <div class="row" style="gap:8px"><span class="amt">${eur(x.amount)}</span>${x.id ? `<button class="ghost danger" style="min-height:36px" onclick='delMortgage(${JSON.stringify(String(x.id))})' aria-label="Delete">Delete</button>` : ''}</div></div>`).join('') : '';
   return `<div class="small muted">Sabadell mortgage</div><h1>Mortgage</h1>${syncLine()}
   ${S ? `<div class="hero"><span class="lbl">Still owed today (estimate)</span><div><span class="big">${eur(S.bal)}</span></div>
-    <span class="note">${payoff ? `At ${eur(S.pay, true)} a month it is paid off around ${monthName(payoff)}, with about ${eur(S.futureInterest)} interest still to pay.` : 'Add the monthly mortgage payment as a fixed bill to see when it is paid off.'}</span></div>
+    <span class="note">${paidOff ? `At ${eur(S.pay, true)} a month${S.extra ? ` plus ${eur(S.extra)} overpayment` : ''} it is paid off around ${monthName(paidOff)}, with about ${eur(S.futureInterest)} interest still to pay.` : 'Add the monthly mortgage payment as a fixed bill to see when it is paid off.'}</span></div>
   <div class="card" style="margin-top:12px">
     <div class="row small"><span class="muted">Last balance from the bank</span><span style="text-align:right">${eur(S.chk.amount)} on ${esc(niceDate(S.chk.date))}</span></div>
     <div class="row small" style="margin-top:6px"><span class="muted">Paid off since then by regular payments</span><span>${eur(S.principal)}</span></div>
     <div class="row small" style="margin-top:6px"><span class="muted">Paid off since then by overpayments</span><span>${eur(S.over)}</span></div>
     <div class="row small" style="margin-top:6px"><span class="muted">Interest paid since then</span><span>${eur(S.interest)}</span></div>
     <div class="row small" style="margin-top:6px"><span class="muted">Overpaid in ${today().slice(0, 4)}</span><span>${eur(S.yearOver)}</span></div></div>` : '<div class="box bad">Enter the balance from your bank to start tracking.</div>'}
+  ${S && S.extra && S.months != null && S.base.months != null ? `<div class="box ok"><b>Your ${eur(S.extra)} a month saves about ${eur(S.base.interest - S.futureInterest)} in interest</b><br>It also pays off the mortgage about ${((S.base.months - S.months) / 12).toFixed(1)} years sooner, if the bank uses it to shorten the term. The app counts it every month, so only log extra overpayments on top of it. To change or stop it, tap Mortgage overpayment under <a href="#bills/${curMonth()}">Fixed bills</a>.</div>` : ''}
   ${form}
   <h2>Log</h2>${list || '<div class="empty">Nothing logged yet.</div>'}
   <div class="tiny muted" style="margin-top:10px">The balance is an estimate at ${(mortgageRate() * 100).toFixed(2)}% interest, with the payment on day ${payDay()} of each month. Both can be changed in the Settings tab of the sheet. The monthly payment comes from <a href="#bill/Mortgage/${curMonth()}">the Mortgage fixed bill</a>.</div>`;
@@ -592,7 +613,7 @@ function viewHelp(section) {
   ${S('bills', 'Fixed bills', `Everything that is paid automatically, listed on the Fixed bills screen (tap the Fixed bills line on the Month screen). Yearly bills count as a twelfth per month there, because the pot pays for them. To change an amount, tap the bill and choose from which month it applies; earlier months keep the old amount.`)}
   ${S('limits', 'Limits and saving goal', `Tap Edit limits on the Month screen. Change a limit for this month only or from now on. The screen checks that limits plus saving fit into what is left after fixed bills and the pot.`)}
   ${S('yearly', 'Yearly budgets', `Travel, car repairs and home repairs each have a budget per year. Spending there doesn't touch the monthly "left to spend" number. You see it on the Year screen, and it comes out of the pot.`)}
-  ${S('mortgage', 'Mortgage', `On the Goals tab. It estimates what you still owe from the last balance you entered, the monthly payment and the interest rate. Log overpayments there, and enter the bank's balance once or twice a year to keep it exact.`)}`;
+  ${S('mortgage', 'Mortgage', `On the Goals tab. It estimates what you still owe from the last balance you entered, the monthly payment and the interest rate. A fixed bill called Mortgage overpayment is counted automatically every month. Log only extra overpayments on top of that, and enter the bank's balance once or twice a year to keep it exact.`)}`;
 }
 
 function viewLimits(m) {
